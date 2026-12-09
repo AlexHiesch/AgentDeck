@@ -2,6 +2,7 @@
   --omni-rail: 260px;
   --omni-gap: 8px;
   --omni-radius: 8px;
+  --omni-zoom: 1;
   --omni-font: "IBM Plex Sans", "Segoe UI", "Helvetica Neue", sans-serif;
   --omni-mono: "IBM Plex Mono", "SF Mono", "Cascadia Code", ui-monospace, monospace;
   --omni-ink: var(--orca-foreground, #e8ecef);
@@ -12,6 +13,8 @@
   --omni-accent: var(--orca-primary, #3d9cf0);
   --omni-danger: #f85149;
   --omni-warn: #d29922;
+  --omni-ready: #3fb950;
+  --omni-run: #39d0d8;
 }
 
 * {
@@ -144,6 +147,76 @@ select {
 .session-actions .btn {
   padding: 2px 7px;
   font-size: 11px;
+}
+
+.session-actions .btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.session-busy {
+  font-size: 10.5px;
+  color: var(--omni-muted);
+  white-space: nowrap;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: color-mix(in srgb, #000 45%, transparent);
+}
+
+.modal-backdrop.hidden {
+  display: none;
+}
+
+.modal-card {
+  width: min(360px, 100%);
+  border: 1px solid var(--omni-border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--omni-panel) 96%, #000);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.modal-card h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.modal-body {
+  margin: 0;
+  color: var(--omni-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.modal-field-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.modal-label {
+  font-size: 11px;
+  color: var(--omni-muted);
+}
+
+.modal-input {
+  width: 100%;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .stale-dot {
@@ -487,6 +560,118 @@ select {
     0 0 24px color-mix(in srgb, var(--pane-border, var(--omni-accent)) 28%, transparent);
 }
 
+.screen,
+.pane-compose,
+.harness-hint,
+.term-label {
+  font-size: calc(12px * var(--omni-zoom));
+}
+
+.compose-input {
+  font-size: calc(12.5px * var(--omni-zoom));
+}
+
+body.dense .harness-hint,
+body.dense .dense-hide {
+  display: none;
+}
+
+body.dense .pane-compose {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.run-led {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--omni-muted);
+  box-shadow: 0 0 0 1px color-mix(in srgb, #000 35%, transparent);
+}
+
+.pane.status-ready .run-led {
+  background: var(--omni-ready);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--omni-ready) 55%, transparent);
+}
+
+.pane.status-run .run-led {
+  background: var(--omni-run);
+  animation: run-pulse 1.1s ease-in-out infinite;
+}
+
+.pane.status-you .run-led {
+  background: var(--omni-warn);
+  animation: pulse-ring 1.4s ease-in-out infinite;
+}
+
+.pane.status-gone .run-led {
+  background: var(--omni-danger);
+}
+
+.pane.status-idle .run-led {
+  background: #3d4654;
+}
+
+.run-chip {
+  border: 1px solid var(--omni-border);
+  border-radius: 999px;
+  padding: 1px 6px;
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+  text-transform: lowercase;
+  color: var(--omni-muted);
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-chip.ready {
+  color: var(--omni-ready);
+  border-color: color-mix(in srgb, var(--omni-ready) 45%, var(--omni-border));
+}
+
+.run-chip.run {
+  color: var(--omni-run);
+  border-color: color-mix(in srgb, var(--omni-run) 45%, var(--omni-border));
+}
+
+.run-chip.you {
+  color: var(--omni-warn);
+  border-color: color-mix(in srgb, var(--omni-warn) 50%, var(--omni-border));
+}
+
+.run-chip.gone {
+  color: var(--omni-danger);
+  border-color: color-mix(in srgb, var(--omni-danger) 45%, var(--omni-border));
+}
+
+.run-chip.idle {
+  opacity: 0.7;
+}
+
+@keyframes run-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--omni-run) 0%, transparent);
+    transform: scale(1);
+  }
+  50% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--omni-run) 35%, transparent);
+    transform: scale(1.08);
+  }
+}
+
+.pane.status-run {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--omni-run) 22%, transparent);
+}
+
+.pane.status-ready {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--omni-ready) 14%, transparent);
+}
+
+.pane.status-you,
 .pane.needs-you {
   animation: pulse-ring 1.4s ease-in-out infinite;
 }

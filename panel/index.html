@@ -28,6 +28,11 @@
           <button id="color-selected" class="btn" type="button" title="Color all selected panes">
             Color selected
           </button>
+          <div class="seg zoom-seg" title="Preview text size (handy for 3×3 / 4×4)">
+            <button id="zoom-out" type="button" title="Smaller text">A−</button>
+            <button id="zoom-reset" type="button" title="Reset text size">A</button>
+            <button id="zoom-in" type="button" title="Larger text">A+</button>
+          </div>
           <button id="refresh" class="btn" type="button">Refresh fleet</button>
           <label class="live-label" title="Auto-refresh catalog across local + remote">
             <input id="live-toggle" type="checkbox" checked />
@@ -46,6 +51,7 @@
           <button id="session-rename" class="btn ghost" type="button">Rename</button>
           <button id="session-delete" class="btn ghost" type="button">Delete</button>
         </div>
+        <div id="session-busy" class="session-busy hidden" aria-live="polite">Saving…</div>
       </div>
 
       <div class="main">
@@ -87,6 +93,22 @@
 
     <div id="color-pop" class="color-pop hidden" role="dialog" aria-label="Border color"></div>
     <div id="ctx-menu" class="ctx-menu hidden" role="menu" aria-label="Pane actions"></div>
+
+    <div id="session-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="session-modal-title">
+      <div class="modal-card">
+        <h3 id="session-modal-title">Session</h3>
+        <p id="session-modal-body" class="modal-body"></p>
+        <label id="session-modal-field-wrap" class="modal-field-wrap">
+          <span class="modal-label">Name</span>
+          <input id="session-modal-input" class="field modal-input" type="text" maxlength="64" autocomplete="off" />
+        </label>
+        <div class="modal-actions">
+          <button id="session-modal-cancel" class="btn ghost" type="button">Cancel</button>
+          <button id="session-modal-ok" class="btn primary" type="button">OK</button>
+        </div>
+      </div>
+    </div>
+
     <script src="./app.js"></script>
   </body>
 </html>

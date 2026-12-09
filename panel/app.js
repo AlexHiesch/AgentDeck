@@ -30,14 +30,23 @@ const state = {
   drag: null,
   /** True when local layout edits are ahead of storage. */
   dirty: false,
-  wiredGrid: false
+  sessionBusy: false,
+  wiredGrid: false,
+  sessionsWired: false,
+  /** Manual text zoom percent (70–150). Combined with auto density for large grids. */
+  textZoom: 100,
+  /** terminalId → { fingerprint, changedAt, quietAt } for activity signals */
+  activity: {}
 }
 
 let pollTimer = null
 let fleetTimer = null
 let persistTimer = null
 let persistChain = Promise.resolve()
+let sessionOpChain = Promise.resolve()
 let unsubs = []
+/** @type {null | { resolve: (v: any) => void, reject: (e: any) => void, mode: string }} */
+let modalWaiter = null
 
 const el = {
   status: document.getElementById('status'),
@@ -45,10 +54,18 @@ const el = {
   railList: document.getElementById('rail-list'),
   filter: document.getElementById('filter'),
   sessionTabs: document.getElementById('session-tabs'),
+  sessionBusy: document.getElementById('session-busy'),
   colorPop: document.getElementById('color-pop'),
   ctxMenu: document.getElementById('ctx-menu'),
   fleetMeta: document.getElementById('fleet-meta'),
-  liveToggle: document.getElementById('live-toggle')
+  liveToggle: document.getElementById('live-toggle'),
+  modal: document.getElementById('session-modal'),
+  modalTitle: document.getElementById('session-modal-title'),
+  modalBody: document.getElementById('session-modal-body'),
+  modalFieldWrap: document.getElementById('session-modal-field-wrap'),
+  modalInput: document.getElementById('session-modal-input'),
+  modalOk: document.getElementById('session-modal-ok'),
+  modalCancel: document.getElementById('session-modal-cancel')
 }
 
 boot()
@@ -178,80 +195,9 @@ function wireChrome() {
     showColorPop(ids, anchor)
   })
 
-  document.getElementById('session-new')?.addEventListener('click', async () => {
-    const name = window.prompt('New session name', suggestSessionName())
-    if (name == null) return
-    try {
-      await flushPersist()
-      const result = await request('omni.createSession', { name: name.trim() || undefined })
-      applySessionResult(result)
-      state.dirty = false
-      state.selectedPaneIds.clear()
-      render(true)
-      await refreshScreens({ remount: false })
-    } catch (error) {
-      state.error = formatError(error)
-      updateStatus()
-    }
-  })
-
-  document.getElementById('session-dup')?.addEventListener('click', async () => {
-    try {
-      await flushPersist()
-      const result = await request('omni.duplicateSession', {
-        id: state.store?.activeSessionId || state.layout?.activeSessionId
-      })
-      applySessionResult(result)
-      state.dirty = false
-      render(true)
-      await refreshScreens({ remount: false })
-    } catch (error) {
-      state.error = formatError(error)
-      updateStatus()
-    }
-  })
-
-  document.getElementById('session-rename')?.addEventListener('click', async () => {
-    const current =
-      (state.store?.sessions || []).find((s) => s.id === state.store?.activeSessionId)?.name ||
-      'Session'
-    const name = window.prompt('Rename session', current)
-    if (!name) return
-    try {
-      await flushPersist()
-      const result = await request('omni.renameSession', {
-        id: state.store?.activeSessionId,
-        name
-      })
-      applySessionResult(result)
-      state.dirty = false
-      renderSessions()
-      updateStatus()
-    } catch (error) {
-      state.error = formatError(error)
-      updateStatus()
-    }
-  })
-
-  document.getElementById('session-delete')?.addEventListener('click', async () => {
-    const id = state.store?.activeSessionId || state.layout?.activeSessionId
-    if (!id) return
-    if (!window.confirm('Delete this OmniView session? Bindings are only removed from this session.')) {
-      return
-    }
-    try {
-      await flushPersist()
-      const result = await request('omni.deleteSession', { id })
-      applySessionResult(result)
-      state.dirty = false
-      state.selectedPaneIds.clear()
-      render(true)
-      await refreshScreens({ remount: false })
-    } catch (error) {
-      state.error = formatError(error)
-      updateStatus()
-    }
-  })
+  wireSessionChrome()
+  wireSessionModal()
+  wireZoomChrome()
 
   el.filter?.addEventListener('input', () => {
     state.filter = el.filter.value.trim().toLowerCase()
@@ -294,12 +240,223 @@ function wireChrome() {
 
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
+      if (!el.modal?.classList.contains('hidden')) {
+        closeSessionModal(null)
+        return
+      }
       hideColorPop()
       hideCtxMenu()
     }
   })
 
   el.ctxMenu?.addEventListener('click', onCtxMenuClick)
+}
+
+function wireSessionChrome() {
+  document.getElementById('session-new')?.addEventListener('click', () => {
+    void runSessionOp(async () => {
+      const name = await askSessionName({
+        title: 'New session',
+        body: 'Creates a fresh empty board. Your other sessions keep their bindings.',
+        initial: suggestSessionName(),
+        okLabel: 'Create'
+      })
+      if (name == null) return
+      const result = await request('omni.createSession', {
+        name: name.trim() || undefined
+      })
+      applySessionResult(result)
+      state.dirty = false
+      state.selectedPaneIds.clear()
+      render(true)
+      await refreshScreens({ remount: false })
+    })
+  })
+
+  document.getElementById('session-dup')?.addEventListener('click', () => {
+    void runSessionOp(async () => {
+      const result = await request('omni.duplicateSession', {
+        id: activeSessionId()
+      })
+      applySessionResult(result)
+      state.dirty = false
+      state.selectedPaneIds.clear()
+      render(true)
+      await refreshScreens({ remount: false })
+    })
+  })
+
+  document.getElementById('session-rename')?.addEventListener('click', () => {
+    void runSessionOp(async () => {
+      const current = activeSessionName()
+      const name = await askSessionName({
+        title: 'Rename session',
+        body: 'Only renames this board — panes and bindings stay as they are.',
+        initial: current,
+        okLabel: 'Rename'
+      })
+      if (name == null) return
+      const trimmed = name.trim()
+      if (!trimmed || trimmed === current) return
+      const result = await request('omni.renameSession', {
+        id: activeSessionId(),
+        name: trimmed
+      })
+      applySessionResult(result)
+      state.dirty = false
+      renderSessions()
+      updateStatus()
+    })
+  })
+
+  document.getElementById('session-delete')?.addEventListener('click', () => {
+    void runSessionOp(async () => {
+      const id = activeSessionId()
+      if (!id) return
+      if ((state.store?.sessions || state.layout?.sessions || []).length <= 1) {
+        state.error = 'Keep at least one session'
+        updateStatus()
+        return
+      }
+      const ok = await askSessionConfirm({
+        title: 'Delete session?',
+        body: `Delete “${activeSessionName()}”? Bindings in other sessions are untouched.`,
+        okLabel: 'Delete'
+      })
+      if (!ok) return
+      const result = await request('omni.deleteSession', { id })
+      applySessionResult(result)
+      state.dirty = false
+      state.selectedPaneIds.clear()
+      render(true)
+      await refreshScreens({ remount: false })
+    })
+  })
+}
+
+function wireSessionModal() {
+  el.modalCancel?.addEventListener('click', () => closeSessionModal(null))
+  el.modalOk?.addEventListener('click', () => submitSessionModal())
+  el.modalInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      submitSessionModal()
+    }
+  })
+  el.modal?.addEventListener('click', (event) => {
+    if (event.target === el.modal) closeSessionModal(null)
+  })
+}
+
+function activeSessionId() {
+  return state.store?.activeSessionId || state.layout?.activeSessionId || null
+}
+
+function activeSessionName() {
+  const id = activeSessionId()
+  const sessions = state.store?.sessions || state.layout?.sessions || []
+  return sessions.find((s) => s.id === id)?.name || 'Session'
+}
+
+function setSessionBusy(busy) {
+  state.sessionBusy = busy
+  if (el.sessionBusy) el.sessionBusy.classList.toggle('hidden', !busy)
+  document.querySelectorAll('.session-actions .btn').forEach((button) => {
+    button.disabled = busy
+  })
+}
+
+async function runSessionOp(fn) {
+  const run = sessionOpChain.then(async () => {
+    setSessionBusy(true)
+    try {
+      await flushPersist()
+      await fn()
+      state.error = null
+    } catch (error) {
+      state.error = formatError(error)
+      updateStatus()
+    } finally {
+      setSessionBusy(false)
+    }
+  })
+  sessionOpChain = run.catch(() => {})
+  await run
+}
+
+function askSessionName({ title, body, initial, okLabel }) {
+  return openSessionModal({
+    mode: 'prompt',
+    title,
+    body,
+    initial: initial || '',
+    okLabel: okLabel || 'OK',
+    showInput: true
+  })
+}
+
+function askSessionConfirm({ title, body, okLabel }) {
+  return openSessionModal({
+    mode: 'confirm',
+    title,
+    body,
+    okLabel: okLabel || 'OK',
+    showInput: false
+  }).then((value) => value === true)
+}
+
+function openSessionModal({ mode, title, body, initial = '', okLabel = 'OK', showInput }) {
+  // Orca plugin iframes throw on window.prompt/confirm — never call those APIs.
+  return new Promise((resolve, reject) => {
+    if (!el.modal) {
+      if (mode === 'confirm') {
+        resolve(true)
+        return
+      }
+      resolve(initial || suggestSessionName())
+      return
+    }
+    if (modalWaiter) {
+      modalWaiter.resolve(null)
+      modalWaiter = null
+    }
+    modalWaiter = { resolve, reject, mode }
+    if (el.modalTitle) el.modalTitle.textContent = title
+    if (el.modalBody) {
+      el.modalBody.textContent = body || ''
+      el.modalBody.classList.toggle('hidden', !body)
+    }
+    if (el.modalFieldWrap) el.modalFieldWrap.classList.toggle('hidden', !showInput)
+    if (el.modalOk) el.modalOk.textContent = okLabel
+    if (el.modalInput) {
+      el.modalInput.value = initial
+    }
+    el.modal.classList.remove('hidden')
+    if (showInput) {
+      queueMicrotask(() => {
+        el.modalInput?.focus()
+        el.modalInput?.select()
+      })
+    } else {
+      queueMicrotask(() => el.modalOk?.focus())
+    }
+  })
+}
+
+function submitSessionModal() {
+  if (!modalWaiter) return
+  if (modalWaiter.mode === 'confirm') {
+    closeSessionModal(true)
+    return
+  }
+  closeSessionModal(el.modalInput?.value ?? '')
+}
+
+function closeSessionModal(value) {
+  el.modal?.classList.add('hidden')
+  const waiter = modalWaiter
+  modalWaiter = null
+  waiter?.resolve(value)
 }
 
 function applySnapshot(snapshot) {
@@ -312,6 +469,9 @@ function applySnapshot(snapshot) {
   state.fleetMs = snapshot.fleetMs || 5000
   state.borderPalette = snapshot.borderPalette || []
   state.maxPanes = snapshot.maxPanes || 16
+  if (snapshot.ui?.textZoom != null) {
+    state.textZoom = clampZoom(snapshot.ui.textZoom)
+  }
   state.error = null
   if (el.liveToggle) el.liveToggle.checked = state.liveFleet
   const versionEl = document.getElementById('plugin-version')
@@ -320,6 +480,68 @@ function applySnapshot(snapshot) {
     versionEl.title = snapshot.version
       ? `OmniView plugin v${snapshot.version}`
       : 'Plugin version'
+  }
+  applyTextZoom()
+}
+
+function wireZoomChrome() {
+  document.getElementById('zoom-out')?.addEventListener('click', () => bumpTextZoom(-10))
+  document.getElementById('zoom-in')?.addEventListener('click', () => bumpTextZoom(10))
+  document.getElementById('zoom-reset')?.addEventListener('click', () => {
+    state.textZoom = 100
+    applyTextZoom()
+    void persistUiPrefs()
+  })
+  document.addEventListener('keydown', (event) => {
+    if (!(event.metaKey || event.ctrlKey)) return
+    if (event.key === '=' || event.key === '+') {
+      event.preventDefault()
+      bumpTextZoom(10)
+    } else if (event.key === '-') {
+      event.preventDefault()
+      bumpTextZoom(-10)
+    } else if (event.key === '0') {
+      event.preventDefault()
+      state.textZoom = 100
+      applyTextZoom()
+      void persistUiPrefs()
+    }
+  })
+}
+
+function clampZoom(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return 100
+  return Math.min(150, Math.max(70, Math.round(n)))
+}
+
+function bumpTextZoom(delta) {
+  state.textZoom = clampZoom(state.textZoom + delta)
+  applyTextZoom()
+  void persistUiPrefs()
+}
+
+function autoDensityFactor() {
+  const n = state.layout?.panes?.length || 1
+  if (n >= 13) return 0.78
+  if (n >= 9) return 0.84
+  if (n >= 5) return 0.92
+  return 1
+}
+
+function applyTextZoom() {
+  const zoom = (clampZoom(state.textZoom) / 100) * autoDensityFactor()
+  document.documentElement.style.setProperty('--omni-zoom', String(zoom))
+  document.body.classList.toggle('dense', (state.layout?.panes?.length || 0) >= 9)
+  const reset = document.getElementById('zoom-reset')
+  if (reset) reset.title = `Text ${state.textZoom}% (auto density ×${autoDensityFactor().toFixed(2)})`
+}
+
+async function persistUiPrefs() {
+  try {
+    await request('omni.setUi', { textZoom: state.textZoom })
+  } catch {
+    /* non-fatal */
   }
 }
 
@@ -337,6 +559,7 @@ function render(remountGrid) {
     patchScreens()
   }
   markGridButtons()
+  applyTextZoom()
   updateStatus()
 }
 
@@ -361,32 +584,25 @@ function renderSessions() {
       }</button>`
     })
     .join('')
-  el.sessionTabs.querySelectorAll('[data-session-id]').forEach((button) => {
-    button.addEventListener('click', async () => {
+  if (!state.sessionsWired && el.sessionTabs) {
+    state.sessionsWired = true
+    el.sessionTabs.addEventListener('click', (event) => {
+      const button = event.target.closest?.('[data-session-id]')
+      if (!button || !el.sessionTabs.contains(button)) return
       const id = button.getAttribute('data-session-id')
-      if (!id || id === active) return
-      const target = sessions.find((s) => s.id === id)
-      const boundHere = (state.layout?.panes || []).some((p) => p.binding)
-      if (boundHere && target && target.hasBindings === false) {
-        const ok = window.confirm(
-          `"${target.name}" is a separate empty board. Bindings in your current session stay put. Switch anyway?`
-        )
-        if (!ok) return
-      }
-      try {
-        await flushPersist()
+      const current = activeSessionId()
+      if (!id || id === current) return
+      void runSessionOp(async () => {
         const result = await request('omni.switchSession', { id })
         applySessionResult(result)
         state.dirty = false
         state.selectedPaneIds.clear()
         render(true)
+        applyTextZoom()
         await refreshScreens({ remount: false })
-      } catch (error) {
-        state.error = formatError(error)
-        updateStatus()
-      }
+      })
     })
-  })
+  }
 }
 
 function markGridButtons() {
@@ -550,7 +766,7 @@ function remountGridDom() {
 function renderPaneShell(pane) {
   const binding = pane.binding
   const selected = state.selectedPaneIds.has(pane.id)
-  const needs = binding ? surfaceNeedsYou(binding) : false
+  const status = paneRunStatus(pane)
   const stale = binding?.stale?.status && binding.stale.status !== 'ok' ? binding.stale : null
   const title =
     pane.title ||
@@ -560,7 +776,7 @@ function renderPaneShell(pane) {
   const host = binding?.hostLabel || binding?.hostId || ''
   const liveTerminal = Boolean(binding?.terminalId) && !stale
 
-  return `<section class="pane ${selected ? 'selected' : ''} ${needs ? 'needs-you' : ''} ${
+  return `<section class="pane ${selected ? 'selected' : ''} status-${status.key} ${
     stale ? 'stale' : ''
   }" data-pane-id="${escapeAttr(pane.id)}" style="--pane-border:${escapeAttr(pane.borderColor)}">
     <header class="pane-head" draggable="true" data-pane-id="${escapeAttr(pane.id)}">
@@ -568,11 +784,16 @@ function renderPaneShell(pane) {
       <button class="swatch" type="button" title="Border color" style="background:${escapeAttr(
         pane.borderColor
       )}"></button>
+      <span class="run-led" title="${escapeAttr(status.title)}" aria-label="${escapeAttr(
+        status.title
+      )}"></span>
       <input class="pane-title" value="${escapeAttr(title)}" placeholder="Custom title" />
       <div class="pane-actions">
+        <span class="run-chip ${escapeAttr(status.key)}" title="${escapeAttr(status.title)}">${escapeHtml(
+          status.label
+        )}</span>
         ${harness ? `<span class="harness-chip" title="Agent harness">${escapeHtml(harness)}</span>` : ''}
-        ${host ? `<span class="host-chip" title="Host">${escapeHtml(shortHost(host))}</span>` : ''}
-        ${stale ? `<span class="badge needs" title="${escapeAttr(stale.reason || '')}">stale</span>` : ''}
+        ${host ? `<span class="host-chip dense-hide" title="Host">${escapeHtml(shortHost(host))}</span>` : ''}
         <button class="icon-btn" type="button" data-action="focus" title="Focus terminal (keep OmniView)" ${
           liveTerminal ? '' : 'disabled'
         }>↗</button>
@@ -693,7 +914,8 @@ function wirePaneNode(node) {
   node.querySelectorAll('[data-action="clear"]').forEach((button) => {
     button.addEventListener('click', (event) => {
       event.stopPropagation()
-      updatePane(paneId, { binding: null, title: '' }, { remount: true, persist: 'flush' })
+      event.preventDefault()
+      clearPane(paneId)
     })
   })
 
@@ -762,6 +984,7 @@ async function sendFromCompose(paneId, compose) {
 }
 
 function patchScreens() {
+  let activityChanged = false
   for (const pane of state.layout?.panes || []) {
     const terminalId = pane.binding?.terminalId
     if (!terminalId) continue
@@ -772,6 +995,9 @@ function patchScreens() {
     const entry = state.screens[terminalId]
     const text = normalizeScreenText(entry)
     const next = text || '… waiting for output'
+    const before = state.activity[terminalId]?.fingerprint
+    noteScreenActivity(terminalId, next)
+    if (state.activity[terminalId]?.fingerprint !== before) activityChanged = true
     if (node.dataset.raw !== next) {
       const stick = node.scrollTop + node.clientHeight >= node.scrollHeight - 24
       node.textContent = next
@@ -780,21 +1006,38 @@ function patchScreens() {
       if (stick) node.scrollTop = node.scrollHeight
     }
   }
+  if (activityChanged) patchPaneChrome()
 }
 
 function patchPaneChrome() {
   for (const pane of state.layout?.panes || []) {
     const node = el.grid.querySelector(`[data-pane-id="${cssEscape(pane.id)}"]`)
     if (!node) continue
+    const status = paneRunStatus(pane)
     const stale = pane.binding?.stale?.status && pane.binding.stale.status !== 'ok'
     node.classList.toggle('selected', state.selectedPaneIds.has(pane.id))
-    node.classList.toggle('needs-you', Boolean(pane.binding && surfaceNeedsYou(pane.binding)))
     node.classList.toggle('stale', Boolean(stale))
+    for (const key of ['idle', 'ready', 'run', 'you', 'gone']) {
+      node.classList.toggle(`status-${key}`, status.key === key)
+    }
+    // Back-compat class used by older CSS.
+    node.classList.toggle('needs-you', status.key === 'you')
     node.style.setProperty('--pane-border', pane.borderColor)
     const swatch = node.querySelector('.swatch')
     if (swatch) {
       swatch.style.background = pane.borderColor
       swatch.title = `Border color ${pane.borderColor}`
+    }
+    const led = node.querySelector('.run-led')
+    if (led) {
+      led.title = status.title
+      led.setAttribute('aria-label', status.title)
+    }
+    const chip = node.querySelector('.run-chip')
+    if (chip) {
+      chip.className = `run-chip ${status.key}`
+      chip.textContent = status.label
+      chip.title = status.title
     }
     const check = node.querySelector('.pane-check')
     if (check) check.checked = state.selectedPaneIds.has(pane.id)
@@ -895,12 +1138,88 @@ function extractReadable(value, depth = 0) {
 }
 
 function surfaceNeedsYou(binding) {
+  if (!binding) return false
   const byTerm = state.attention[`term:${binding.terminalId}`]
   if (byTerm?.needsYou) return true
   for (const value of Object.values(state.attention)) {
     if (value?.terminalId === binding.terminalId && value.needsYou) return true
   }
   return binding.agentState === 'blocked' || binding.agentState === 'waiting'
+}
+
+/**
+ * Pane run signal — combines agent.state, attention events, and screen activity.
+ * ready  = idle / done / quiet terminal
+ * run    = working / streaming output
+ * you    = blocked / waiting for human
+ * gone   = stale binding (killed / closed)
+ * idle   = unbound empty pane
+ */
+function paneRunStatus(pane) {
+  const binding = pane?.binding
+  if (!binding) {
+    return { key: 'idle', label: 'empty', title: 'Drop a surface here' }
+  }
+  if (binding.stale?.status && binding.stale.status !== 'ok') {
+    return {
+      key: 'gone',
+      label: 'gone',
+      title: binding.stale.reason || 'Session closed or missing from fleet'
+    }
+  }
+  if (surfaceNeedsYou(binding)) {
+    return { key: 'you', label: 'needs you', title: 'Agent is waiting for input' }
+  }
+  const agentState = String(
+    attentionStateFor(binding) || binding.agentState || ''
+  ).toLowerCase()
+  if (
+    agentState === 'working' ||
+    agentState === 'running' ||
+    agentState === 'active' ||
+    agentState === 'busy'
+  ) {
+    return { key: 'run', label: 'running', title: `Agent ${agentState}` }
+  }
+  const activity = binding.terminalId ? state.activity[binding.terminalId] : null
+  if (activity?.changedAt && Date.now() - activity.changedAt < 2500) {
+    return { key: 'run', label: 'streaming', title: 'Terminal output changing' }
+  }
+  if (
+    agentState === 'idle' ||
+    agentState === 'ready' ||
+    agentState === 'completed' ||
+    agentState === 'done' ||
+    agentState === 'success'
+  ) {
+    return { key: 'ready', label: 'ready', title: `Agent ${agentState}` }
+  }
+  if (binding.kind === 'agent' || binding.kind === 'bot') {
+    return { key: 'ready', label: 'ready', title: 'No attention signal — treating as ready' }
+  }
+  return { key: 'ready', label: 'live', title: 'Terminal bound and quiet' }
+}
+
+function attentionStateFor(binding) {
+  if (!binding?.terminalId) return null
+  const byTerm = state.attention[`term:${binding.terminalId}`]
+  if (byTerm?.state) return byTerm.state
+  for (const value of Object.values(state.attention)) {
+    if (value?.terminalId === binding.terminalId && value.state) return value.state
+  }
+  return null
+}
+
+function noteScreenActivity(terminalId, text) {
+  if (!terminalId) return
+  const fingerprint = String(text || '').slice(-800)
+  const prev = state.activity[terminalId]
+  if (!prev || prev.fingerprint !== fingerprint) {
+    state.activity[terminalId] = {
+      fingerprint,
+      changedAt: Date.now()
+    }
+  }
 }
 
 function selectPanes(paneId, event) {
@@ -949,6 +1268,43 @@ function updatePane(paneId, patch, { remount = false, persist = 'debounce' } = {
   }
   if (persist === 'flush') void flushPersist()
   else schedulePersist()
+}
+
+/** Instant clear — replace one pane DOM, persist in background, keep dirty until saved. */
+function clearPane(paneId) {
+  if (!state.layout) return
+  const terminalId = state.layout.panes.find((p) => p.id === paneId)?.binding?.terminalId
+  state.layout = {
+    ...state.layout,
+    panes: state.layout.panes.map((pane) =>
+      pane.id === paneId ? { ...pane, binding: null, title: '' } : pane
+    ),
+    activePresetId: null
+  }
+  state.dirty = true
+  if (terminalId && state.screens[terminalId]) {
+    const nextScreens = { ...state.screens }
+    delete nextScreens[terminalId]
+    state.screens = nextScreens
+  }
+  if (terminalId && state.activity[terminalId]) {
+    delete state.activity[terminalId]
+  }
+  const pane = state.layout.panes.find((p) => p.id === paneId)
+  const node = el.grid.querySelector(`[data-pane-id="${cssEscape(paneId)}"]`)
+  if (pane && node) {
+    const wrap = document.createElement('div')
+    wrap.innerHTML = renderPaneShell(pane)
+    const next = wrap.firstElementChild
+    node.replaceWith(next)
+    wirePaneNode(next)
+  } else {
+    remountGridDom()
+  }
+  patchPaneChrome()
+  updateStatus()
+  // Persist ASAP; do not await — UI already cleared.
+  void flushPersist()
 }
 
 function colorPanes(paneIds, color) {
@@ -1327,7 +1683,7 @@ async function onCtxMenuClick(event) {
     return
   }
   if (action === 'clear') {
-    updatePane(paneId, { binding: null, title: '' }, { remount: true, persist: 'flush' })
+    clearPane(paneId)
     return
   }
   if (action === 'remove') {
