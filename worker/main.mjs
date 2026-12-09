@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process'
 
 const LAYOUT_KEY = 'omni.layout'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.3.8'
+const PLUGIN_VERSION = '1.3.9'
 const UI_KEY = 'omni.ui'
 const BORDER_PALETTE = [
   '#3d9cf0',
