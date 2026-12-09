@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process'
 
 const LAYOUT_KEY = 'omni.layout'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.3.6'
+const PLUGIN_VERSION = '1.3.7'
 const UI_KEY = 'omni.ui'
 const BORDER_PALETTE = [
   '#3d9cf0',
@@ -133,7 +133,7 @@ export default function activate(orca) {
     const current = await loadUi(orca)
     const next = {
       ...current,
-      textZoom: clampInt(input?.textZoom, 70, 150, current.textZoom || 100)
+      textZoom: clampInt(input?.textZoom, 50, 160, current.textZoom || 100)
     }
     await orca.host.call('storage.set', { key: UI_KEY, value: next })
     return { ui: next }
@@ -509,7 +509,7 @@ async function loadUi(orca) {
     const value = stored?.value
     if (!value || typeof value !== 'object') return { textZoom: 100 }
     return {
-      textZoom: clampInt(value.textZoom, 70, 150, 100)
+      textZoom: clampInt(value.textZoom, 50, 160, 100)
     }
   } catch {
     return { textZoom: 100 }
