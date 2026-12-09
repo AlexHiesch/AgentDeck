@@ -583,7 +583,8 @@ function screenTarget(binding) {
     sessionId,
     botAddress: binding.botAddress || undefined,
     botOn: binding.botOn || undefined,
-    hostId: binding.hostId || undefined
+    hostId: binding.hostId || undefined,
+    kind: binding.kind || undefined
   }
 }
 
@@ -591,6 +592,7 @@ function screenTarget(binding) {
 function isChatBinding(binding) {
   if (!binding) return false
   if (binding.kind === 'bot' && binding.botAddress) return true
+  if (binding.kind === 'agent') return true
   const target = screenTarget(binding)
   return Boolean(target.chatId || target.sessionId)
 }
@@ -1491,16 +1493,36 @@ async function sendFromCompose(paneId, compose) {
   }
 }
 
+function screenEntryForBinding(binding) {
+  const key = screenKey(binding)
+  if (!key) return null
+  if (state.screens[key]) return { key, entry: state.screens[key] }
+  const target = screenTarget(binding)
+  const aliases = [
+    target.terminalId,
+    target.chatId ? `chat:${target.chatId}` : null,
+    target.sessionId ? `chat:${target.sessionId}` : null,
+    binding.kind === 'bot' && target.botAddress
+      ? `bot:${target.botOn || 'local'}:${target.botAddress}`
+      : null
+  ].filter(Boolean)
+  for (const alias of aliases) {
+    if (state.screens[alias]) return { key: alias, entry: state.screens[alias] }
+  }
+  return { key, entry: null }
+}
+
 function patchScreens() {
   let activityChanged = false
   for (const pane of state.layout?.panes || []) {
-    const key = screenKey(pane.binding)
-    if (!key) continue
+    const found = screenEntryForBinding(pane.binding)
+    if (!found) continue
+    const key = screenKey(pane.binding) || found.key
     const node = el.grid.querySelector(`.screen[data-screen-key="${cssEscape(key)}"]`)
     if (!node) continue
-    const entry = state.screens[key]
+    const entry = found.entry
     if (!entry) continue
-    const next = entry.text || '… waiting for output'
+    const next = entry.text || (isChatBinding(pane.binding) ? '… loading conversation' : '… waiting for output')
     const before = state.activity[key]?.fingerprint
     noteScreenActivity(key, next)
     if (state.activity[key]?.fingerprint !== before) activityChanged = true
@@ -2435,16 +2457,56 @@ async function refreshScreens({ force = false, priority = [] } = {}) {
       if (key) wanted.add(key)
     }
   }
+  // Paint a local tip immediately so panes never sit on the static HTML placeholder.
+  let tipped = false
+  for (const pane of state.layout?.panes || []) {
+    const binding = pane.binding
+    const key = screenKey(binding)
+    if (!key || (binding.stale?.status && binding.stale.status !== 'ok')) continue
+    const current = state.screens[key]
+    if (current?.text && current.source !== 'loading') continue
+    const tip = isChatBinding(binding)
+      ? binding.kind === 'bot'
+        ? `… looking up ${binding.botAddress || 'bot'} conversation`
+        : `… reading ${binding.agent || 'agent'} conversation`
+      : `… reading ${binding.hostLabel || binding.hostId || 'terminal'}`
+    if (!current || current.text !== tip) {
+      state.screens[key] = {
+        text: tip,
+        source: 'loading',
+        state: null,
+        rev: (current?.rev || 0) + 1,
+        at: Date.now()
+      }
+      tipped = true
+    }
+  }
+  if (tipped) patchScreens()
   screensInflight = true
   try {
     const result = await request(
       'omni.readScreens',
       { targets, known, priority: [...wanted], force },
-      45000
+      20000
     )
     ingestScreens(result?.screens)
   } catch (error) {
     state.error = formatError(error)
+    // Surface the failure in every still-loading pane.
+    for (const pane of state.layout?.panes || []) {
+      const key = screenKey(pane.binding)
+      if (!key) continue
+      const current = state.screens[key]
+      if (current && current.source !== 'loading' && current.text) continue
+      state.screens[key] = {
+        text: `// pane read failed\n// ${formatError(error)}`,
+        source: 'empty',
+        state: null,
+        rev: (current?.rev || 0) + 1,
+        at: Date.now()
+      }
+    }
+    patchScreens()
     updateStatus()
   } finally {
     screensInflight = false

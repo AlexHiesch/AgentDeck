@@ -11,7 +11,7 @@ import { join } from 'node:path'
 const LAYOUT_KEY = 'omni.layout'
 const CATALOG_CACHE_KEY = 'omni.catalogCache'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.4.3'
+const PLUGIN_VERSION = '1.4.4'
 
 // Fleet scan pacing. The host tier is in-process RPC; the CLI tier spawns processes.
 const HOST_TIER_MIN_MS = 2500
@@ -586,11 +586,16 @@ export default function activate(orca) {
     }
     const resolved = resolveScreenTarget(target)
     const key = screenKeyOf(resolved)
-    // Named agent sessions (and bots) take messages via agent send; plain shells stay on the PTY.
-    const sessionChatId = resolved.chatId || resolved.sessionId || null
-    const asChat = Boolean(sessionChatId || (resolved.botAddress && !resolved.terminalId))
+    // agent send only accepts chat sessions; terminal agents need the PTY / orchestration path.
+    const asChat = Boolean(
+      resolved.chatId || (resolved.botAddress && !resolved.terminalId) || resolved.kind === 'bot'
+    )
     const sent = asChat
-      ? await sendToChat(orca, { ...resolved, chatId: sessionChatId || resolved.chatId }, text)
+      ? await sendToChat(
+          orca,
+          { ...resolved, chatId: resolved.chatId || resolved.sessionId || null },
+          text
+        )
       : await sendToTerminal(orca, resolved.terminalId, resolved.hostId, text, Boolean(input?.enter))
 
     // Re-read shortly after so the pane shows the result.
@@ -2931,7 +2936,8 @@ function screenEntry(terminalId) {
       unchanged: 0,
       wantedAt: 0,
       inflight: null,
-      onFirst: null
+      onFirst: null,
+      aliases: []
     }
     screens.set(terminalId, entry)
   }
@@ -2962,6 +2968,24 @@ function setScreen(orca, key, entry, text, source, state = null) {
     notify()
   }
   screenPushQueue.add(key)
+  // Mirror under every alias the pane might still be keyed by (terminal vs chat:session).
+  for (const alias of entry.aliases || []) {
+    if (!alias || alias === key) continue
+    const other = screenEntry(alias)
+    other.aliases = entry.aliases
+    other.wantedAt = Math.max(other.wantedAt || 0, entry.wantedAt || 0)
+    if (other.text === text && other.source === source && other.state === state) continue
+    other.text = text
+    other.source = source
+    other.state = state
+    other.rev += 1
+    if (other.onFirst) {
+      const notify = other.onFirst
+      other.onFirst = null
+      notify()
+    }
+    screenPushQueue.add(alias)
+  }
   if (!screenPushTimer) {
     screenPushTimer = setTimeout(() => {
       screenPushTimer = null
@@ -2972,7 +2996,6 @@ function setScreen(orca, key, entry, text, source, state = null) {
       const cutoff = Date.now() - PANEL_ACTIVE_WINDOW_MS
       for (const id of keys) {
         const current = screens.get(id)
-        // Push anything a pane asked for recently (or that is still mid-read).
         if (
           current?.text != null &&
           (current.wantedAt >= cutoff || current.inflight || current.source === 'loading')
@@ -3020,18 +3043,23 @@ function normalizeTarget(raw) {
       : null,
     botAddress: raw.botAddress ? String(raw.botAddress).replace(/^bot:/, '') : null,
     botOn: raw.botOn ? String(raw.botOn) : null,
-    hostId: raw.hostId ? String(raw.hostId) : null
+    hostId: raw.hostId ? String(raw.hostId) : null,
+    kind: raw.kind ? String(raw.kind) : null
   }
   return screenKeyOf(target) ? target : null
 }
 
 /** Attach a late sessionId from the fleet so panel terminal binds share the chat: key. */
 function resolveScreenTarget(target) {
-  if (!target || target.chatId || target.sessionId || !target.terminalId) return target
-  const row = [...(cliFleet.rows || []), ...(fleet.value?.catalog || [])].find(
-    (r) => r.terminalId === target.terminalId && r.sessionId
-  )
-  return row?.sessionId ? { ...target, sessionId: String(row.sessionId) } : target
+  if (!target) return target
+  if (target.chatId || target.sessionId) return target
+  if (target.terminalId) {
+    const row = [...(cliFleet.rows || []), ...(fleet.value?.catalog || [])].find(
+      (r) => r.terminalId === target.terminalId && r.sessionId
+    )
+    if (row?.sessionId) return { ...target, sessionId: String(row.sessionId), kind: target.kind || row.kind }
+  }
+  return target
 }
 
 function environmentFromHost(hostId) {
@@ -3041,16 +3069,32 @@ function environmentFromHost(hostId) {
   return null
 }
 
+/** Map a host id, bot `--on`, or route label to the CLI `--environment` selector (prefer id). */
+function resolveCliEnvironment(...hints) {
+  const routes = cliFleet.routes?.list || []
+  for (const hint of hints) {
+    if (hint == null || hint === '') continue
+    let value = String(hint)
+    if (value.startsWith('runtime:')) value = value.slice('runtime:'.length)
+    if (!value || value === 'local') continue
+    const hit = routes.find(
+      (r) => r.environment === value || r.name === value || r.label === value || r.key === `runtime:${value}`
+    )
+    if (hit?.environment) return hit.environment
+    // Unknown to the cache — still pass through; Orca resolves names and ids.
+    return value
+  }
+  return null
+}
+
 /** Where a chat or bot is answered from: a paired server, or null for this computer. */
 function environmentForChat(target) {
-  // Prefer the id the server's fleet scan already answers to; a roster's `on`
-  // (its name, or id when two servers share one) covers a bot without a matched host.
-  return environmentFromHost(target.hostId) || (target.botAddress && target.botOn) || null
+  return resolveCliEnvironment(target.hostId, target.botOn)
 }
 
 /** The paired-server environment a terminal lives on, or null for this runtime. */
 function environmentForTerminal(terminalId, hostHint) {
-  return environmentFromHost(terminalHosts.get(String(terminalId)) || hostHint || null)
+  return resolveCliEnvironment(terminalHosts.get(String(terminalId)) || hostHint || null)
 }
 
 /** Terminals whose output changed recently share the rendered-frame budget. */
@@ -3073,18 +3117,33 @@ function renderedFrameInterval(priority) {
  * @param {{ preferCli?: boolean, force?: boolean, priority?: boolean }} [opts]
  * @returns {Promise<void>}
  */
+function screenAliasesFor(target, key) {
+  const aliases = new Set([key].filter(Boolean))
+  if (target?.terminalId) aliases.add(String(target.terminalId))
+  if (target?.chatId) aliases.add(`chat:${target.chatId}`)
+  if (target?.sessionId) aliases.add(`chat:${target.sessionId}`)
+  if (target?.botAddress) aliases.add(`bot:${target.botOn || 'local'}:${target.botAddress}`)
+  return [...aliases]
+}
+
 function refreshScreen(orca, target, opts = {}) {
   const resolved = resolveScreenTarget(target)
   const key = screenKeyOf(resolved)
   const entry = screenEntry(key)
   entry.wantedAt = Date.now()
+  entry.aliases = screenAliasesFor(resolved, key)
   if (entry.inflight) return entry.inflight
-  // Named agent sessions (chat or terminal) read via `agent read`. Plain shells keep terminal read.
+  // Chats, bots, and any surface with a session id read via `agent read`.
+  // Remote agent terminals without a session id still try agent list before PTY --screen.
   const sessionChatId = resolved.chatId || resolved.sessionId || null
-  const useAgentRead = Boolean(sessionChatId || (resolved.botAddress && !resolved.terminalId))
+  const isBot = Boolean(resolved.botAddress && !resolved.terminalId)
+  const isAgentKind = resolved.kind === 'agent' || resolved.kind === 'bot'
+  const useAgentRead = Boolean(sessionChatId || isBot)
   const work = useAgentRead
     ? refreshChatScreen(orca, key, entry, { ...resolved, chatId: sessionChatId || resolved.chatId }, opts)
-    : doRefreshScreen(orca, resolved.terminalId, entry, resolved.hostId, opts)
+    : isAgentKind
+      ? refreshAgentTerminalScreen(orca, key, entry, resolved, opts)
+      : doRefreshScreen(orca, resolved.terminalId, entry, resolved.hostId, opts)
   const run = work
     .catch((error) => orca.log(`screen read failed for ${key}: ${error?.message || error}`))
     .then(() => {
@@ -3092,6 +3151,86 @@ function refreshScreen(orca, target, opts = {}) {
     })
   entry.inflight = run
   return run
+}
+
+/** Agent terminals on a sleepy remote: discover session id, then agent read — never stick on --screen. */
+async function refreshAgentTerminalScreen(orca, key, entry, target, opts) {
+  const environment = environmentForTerminal(target.terminalId, target.hostId)
+  if (entry.text == null || entry.source === 'loading') {
+    const where = environment
+      ? ` on ${hostLabels.get(`runtime:${environment}`) || environment}`
+      : ''
+    setScreen(orca, key, entry, `… looking up session id${where}`, 'loading')
+  }
+  const sessionId = await lookupSessionIdForTerminal(target.terminalId, environment, opts)
+  if (sessionId) {
+    entry.aliases = screenAliasesFor({ ...target, sessionId }, `chat:${sessionId}`)
+    await refreshChatScreen(
+      orca,
+      `chat:${sessionId}`,
+      screenEntry(`chat:${sessionId}`),
+      { ...target, sessionId, chatId: sessionId },
+      opts
+    )
+    // Keep the terminal-keyed entry in sync for panes that have not remounted yet.
+    const chatEntry = screens.get(`chat:${sessionId}`)
+    if (chatEntry?.text != null) {
+      setScreen(orca, key, entry, chatEntry.text, chatEntry.source, chatEntry.state)
+    }
+    return
+  }
+  // Last resort: PTY read (often unavailable on remote), then a clear error.
+  await doRefreshScreen(orca, target.terminalId, entry, target.hostId, opts)
+  if (entry.source === 'loading' || entry.text == null || entry.source === 'empty') {
+    setScreen(
+      orca,
+      key,
+      entry,
+      `// no Orca session id for ${target.terminalId} yet\n// agent list did not report one — open/turn the agent in Orca, then refresh fleet`,
+      'empty'
+    )
+  }
+}
+
+async function lookupSessionIdForTerminal(terminalId, environment, opts = {}) {
+  const existing = resolveScreenTarget({ terminalId })
+  if (existing?.sessionId) return String(existing.sessionId)
+  const result = await runOrca(['agent', 'list', '--json'], {
+    environment: environment || undefined,
+    timeoutMs: environment ? 20000 : 10000,
+    lane: screenCliLane,
+    urgent: Boolean(opts.force || opts.priority)
+  })
+  if (!result.ok) return null
+  const agents = extractArray(result.payload, ['agents'])
+  const row =
+    [...(cliFleet.rows || []), ...(fleet.value?.catalog || [])].find((r) => r.terminalId === terminalId) ||
+    null
+  for (const agent of agents) {
+    if (!agent?.orcaSessionId || agent.kind === 'chat') continue
+    if (row?.workspaceId && agent.worktreeId && String(agent.worktreeId) !== String(row.workspaceId)) {
+      continue
+    }
+    if (row?.agent && agent.agent && row.agent !== agent.agent) continue
+    // paneKey match when the fleet row remembered it
+    if (agent.paneKey && row?.paneKey && String(agent.paneKey) !== String(row.paneKey)) continue
+    const sessionId = String(agent.orcaSessionId)
+    if (row) row.sessionId = sessionId
+    return sessionId
+  }
+  // Single terminal agent on that host/worktree — take it.
+  const candidates = agents.filter(
+    (a) =>
+      a?.orcaSessionId &&
+      a.kind !== 'chat' &&
+      (!row?.workspaceId || !a.worktreeId || String(a.worktreeId) === String(row.workspaceId))
+  )
+  if (candidates.length === 1) {
+    const sessionId = String(candidates[0].orcaSessionId)
+    if (row) row.sessionId = sessionId
+    return sessionId
+  }
+  return null
 }
 
 async function doRefreshScreen(orca, terminalId, entry, hostHint, opts) {
@@ -3173,6 +3312,8 @@ async function refreshScreenViaCli(orca, terminalId, entry, environment, opts, h
       : ''
     setScreen(orca, terminalId, entry, `… reading terminal${where}`, 'loading')
   }
+  // Paired servers often lack --screen; skip straight to the stream to avoid a wasted spawn.
+  if (environment) entry.noScreen = true
   const frame = await readScreenFromCli(terminalId, environment, entry, isUrgentRead(entry, opts))
   if (frame.ok) {
     const text = frame.text.trim() ? frame.text : `// no output yet for ${terminalId}`
@@ -3187,9 +3328,35 @@ async function refreshScreenViaCli(orca, terminalId, entry, environment, opts, h
   if (frame.missing) cliDownUntil = Date.now() + CLI_DOWN_BACKOFF_MS
   entry.fails += 1
   entry.nextAt = Date.now() + Math.min(60000, 5000 * 2 ** Math.min(entry.fails - 1, 4))
+  if (environment && (entry.text == null || entry.source === 'empty' || entry.source === 'loading')) {
+    const sessionId = await lookupSessionIdForTerminal(terminalId, environment, opts)
+    if (sessionId) {
+      const chatKey = `chat:${sessionId}`
+      const chatEntry = screenEntry(chatKey)
+      chatEntry.aliases = screenAliasesFor(
+        { terminalId, sessionId, hostId: hostHintFromEnv(environment) },
+        chatKey
+      )
+      await refreshChatScreen(
+        orca,
+        chatKey,
+        chatEntry,
+        { terminalId, sessionId, chatId: sessionId, hostId: hostHintFromEnv(environment) },
+        { ...opts, force: true }
+      )
+      if (chatEntry.text != null && chatEntry.source !== 'loading') {
+        setScreen(orca, terminalId, entry, chatEntry.text, chatEntry.source, chatEntry.state)
+        return
+      }
+    }
+  }
   if (entry.text == null || entry.source === 'empty' || entry.source === 'loading') {
     setScreen(orca, terminalId, entry, unreadableNote(terminalId, hostError, frame.error), 'empty')
   }
+}
+
+function hostHintFromEnv(environment) {
+  return environment ? `runtime:${environment}` : null
 }
 
 function unreadableNote(terminalId, hostError, cliError) {
@@ -3332,8 +3499,44 @@ async function resolveBotHomeChat(botAddress, environment, { force = false, urge
       at: Date.now()
     }
   }
+  if (!value.chatId) {
+    const listed = await lookupBotHomeFromAgentList(botAddress, environment, { urgent })
+    if (listed?.chatId) {
+      value = { ...value, chatId: listed.chatId, title: listed.title || value.title, error: null }
+    }
+  }
   botHomeChats.set(cacheKey, value)
   return value
+}
+
+async function lookupBotHomeFromAgentList(botAddress, environment, { urgent = false } = {}) {
+  const result = await runOrca(['agent', 'list', '--json'], {
+    environment: environment || undefined,
+    timeoutMs: environment ? 20000 : 10000,
+    lane: screenCliLane,
+    urgent
+  })
+  if (!result.ok) return null
+  const name = String(botAddress).toLowerCase()
+  const chats = extractArray(result.payload, ['agents']).filter(
+    (a) => a?.orcaSessionId && a.kind === 'chat'
+  )
+  const named = chats.filter(
+    (a) =>
+      String(a.title || '').toLowerCase().includes(name) ||
+      String(a.agent || '').toLowerCase() === name ||
+      String(a.workspace || '').toLowerCase().includes(name)
+  )
+  const pool = named.length ? named : chats
+  const home =
+    pool.find((a) => /home\s*chat/i.test(String(a.title || ''))) ||
+    [...pool].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] ||
+    null
+  if (!home?.orcaSessionId) return null
+  return {
+    chatId: String(home.orcaSessionId).replace(/^chat:/, '').replace(SESSION_ADDRESS_PREFIX, ''),
+    title: home.title || 'Home Chat'
+  }
 }
 
 async function refreshChatScreen(orca, key, entry, target, opts) {
