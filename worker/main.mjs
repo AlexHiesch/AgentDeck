@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process'
 
 const LAYOUT_KEY = 'omni.layout'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.3.10'
+const PLUGIN_VERSION = '1.3.11'
 
 /**
  * Agent ids Orca's host API accepts for launch/resume (plus a few aliases we
