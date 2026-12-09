@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process'
 
 const LAYOUT_KEY = 'omni.layout'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.3.4'
+const PLUGIN_VERSION = '1.3.5'
 const BORDER_PALETTE = [
   '#3d9cf0',
   '#2ec4b6',
@@ -127,7 +127,22 @@ export default function activate(orca) {
   orca.panels.handle('omni.setLayout', async (input) => {
     const store = await loadStore(orca)
     const session = getActiveSession(store)
-    const next = normalizeSession({ ...session, ...(input?.layout || {}) }, session.name)
+    const incoming = input?.layout && typeof input.layout === 'object' ? input.layout : {}
+    // Only board fields — never let client presets/sessions clobber the store shape.
+    const next = normalizeSession(
+      {
+        id: session.id,
+        name: session.name,
+        updatedAt: Date.now(),
+        mode: incoming.mode ?? session.mode,
+        cols: incoming.cols ?? session.cols,
+        rows: incoming.rows ?? session.rows,
+        panes: Array.isArray(incoming.panes) ? incoming.panes : session.panes
+      },
+      session.name
+    )
+    next.id = session.id
+    next.name = session.name
     Object.assign(session, next)
     session.updatedAt = Date.now()
     await saveStore(orca, store)
@@ -302,6 +317,7 @@ export default function activate(orca) {
     const rows = clampInt(input?.rows, 1, 4, 2)
     const store = await loadStore(orca)
     const session = getActiveSession(store)
+    // Reshape in place — keep existing pane bindings/titles/colors, only pad/trim.
     session.mode = 'fixed'
     session.cols = cols
     session.rows = rows
@@ -505,22 +521,16 @@ async function saveStore(orca, store) {
 }
 
 function defaultStore() {
+  // One working board by default. Extra empty "template" sessions felt like they
+  // wiped bindings when switched to — use New / Duplicate + grid snaps instead.
   const main = normalizeSession(
     { mode: 'flexible', cols: 1, rows: 1, panes: [makeEmptyPane(0)] },
     'Main'
   )
-  const morning = normalizeSession(
-    { mode: 'fixed', cols: 2, rows: 2, panes: makeEmptyPanes(4) },
-    'Morning fleet'
-  )
-  const review = normalizeSession(
-    { mode: 'fixed', cols: 4, rows: 4, panes: makeEmptyPanes(16) },
-    'Review wall'
-  )
   return {
     version: 3,
     activeSessionId: main.id,
-    sessions: [main, morning, review]
+    sessions: [main]
   }
 }
 
@@ -536,6 +546,7 @@ function publicStore(store) {
       cols: s.cols,
       rows: s.rows,
       paneCount: s.panes.length,
+      hasBindings: s.panes.some((p) => Boolean(p.binding)),
       staleCount: s.panes.filter((p) => p.binding?.stale?.status && p.binding.stale.status !== 'ok')
         .length
     }))
