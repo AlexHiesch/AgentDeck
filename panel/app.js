@@ -585,14 +585,29 @@ function screenTarget(binding) {
   if (binding.botOn) target.botOn = String(binding.botOn)
   if (binding.hostId) target.hostId = String(binding.hostId)
   if (binding.kind) target.kind = String(binding.kind)
+  if (binding.agent) target.agent = String(binding.agent)
   return target
 }
 
-/** A conversation rather than a terminal: chat agent, named terminal session, or bot. */
+/** Harnesses whose transcripts `agent read` can parse. Pi and the rest stay on the terminal. */
+const TRANSCRIPT_AGENTS = new Set([
+  'claude',
+  'openclaude',
+  'codex',
+  'copilot',
+  'grok',
+  'omp',
+  'opencode',
+  'opencode2',
+  'zcode'
+])
+
+/** A conversation rather than a terminal: chat agent, transcript-backed session, or bot. */
 function isChatBinding(binding) {
   if (!binding) return false
   if (binding.kind === 'bot' && binding.botAddress) return true
-  if (binding.kind === 'agent') return true
+  if (binding.chatId && !binding.terminalId) return true
+  if (binding.terminalId && binding.agent && !TRANSCRIPT_AGENTS.has(binding.agent)) return false
   const target = screenTarget(binding)
   return Boolean(target.chatId || target.sessionId)
 }

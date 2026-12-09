@@ -11,7 +11,22 @@ import { join } from 'node:path'
 const LAYOUT_KEY = 'omni.layout'
 const CATALOG_CACHE_KEY = 'omni.catalogCache'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.4.5'
+const PLUGIN_VERSION = '1.4.6'
+
+/** Agents whose terminal transcripts `orca agent read` can parse. Everyone else is a live terminal. */
+const TRANSCRIPT_AGENTS = new Set([
+  'claude',
+  'openclaude',
+  'codex',
+  'copilot',
+  'grok',
+  'omp',
+  'opencode',
+  'opencode2',
+  'zcode'
+])
+/** Session ids Orca has already refused with agent_no_transcript. Later paints read the PTY. */
+const transcriptMiss = new Set()
 
 // Fleet scan pacing. The host tier is in-process RPC; the CLI tier spawns processes.
 const HOST_TIER_MIN_MS = 2500
@@ -3044,22 +3059,54 @@ function normalizeTarget(raw) {
     botAddress: raw.botAddress ? String(raw.botAddress).replace(/^bot:/, '') : null,
     botOn: raw.botOn ? String(raw.botOn) : null,
     hostId: raw.hostId ? String(raw.hostId) : null,
-    kind: raw.kind ? String(raw.kind) : null
+    kind: raw.kind ? String(raw.kind) : null,
+    agent: raw.agent ? String(raw.agent) : null
   }
   return screenKeyOf(target) ? target : null
 }
 
-/** Attach a late sessionId from the fleet so panel terminal binds share the chat: key. */
+function fleetRowForTarget(target) {
+  if (!target) return null
+  return [...(cliFleet.rows || []), ...(fleet.value?.catalog || [])].find(
+    (r) =>
+      (target.terminalId && r.terminalId === target.terminalId) ||
+      (target.sessionId && (r.sessionId === target.sessionId || r.chatId === target.sessionId)) ||
+      (target.chatId && (r.chatId === target.chatId || r.sessionId === target.chatId))
+  )
+}
+
+/** Attach a late sessionId, agent, and terminal from the fleet so keys and fallbacks line up. */
 function resolveScreenTarget(target) {
   if (!target) return target
-  if (target.chatId || target.sessionId) return target
-  if (target.terminalId) {
-    const row = [...(cliFleet.rows || []), ...(fleet.value?.catalog || [])].find(
-      (r) => r.terminalId === target.terminalId && r.sessionId
-    )
-    if (row?.sessionId) return { ...target, sessionId: String(row.sessionId), kind: target.kind || row.kind }
+  const row = fleetRowForTarget(target)
+  if (!row) return target
+  return {
+    ...target,
+    terminalId: target.terminalId || row.terminalId || null,
+    sessionId: target.sessionId || (!target.chatId && row.sessionId ? String(row.sessionId) : target.sessionId),
+    kind: target.kind || row.kind || null,
+    agent: target.agent || row.agent || null
   }
-  return target
+}
+
+function sessionKeyOf(target) {
+  return target?.chatId || target?.sessionId || null
+}
+
+/** Pi and other harnesses have no transcript file. A missing Claude transcript is the same. */
+function wantsTerminalScreen(target) {
+  if (!target?.terminalId) return false
+  if (target.botAddress && !target.terminalId) return false
+  const id = sessionKeyOf(target)
+  if (id && transcriptMiss.has(String(id))) return true
+  if (target.agent && !TRANSCRIPT_AGENTS.has(String(target.agent))) return true
+  return false
+}
+
+function isNoTranscriptError(error) {
+  return /agent_no_transcript|transcript missing|nothing to read here|no transcript location/i.test(
+    String(error || '')
+  )
 }
 
 function environmentFromHost(hostId) {
@@ -3133,15 +3180,15 @@ function refreshScreen(orca, target, opts = {}) {
   entry.wantedAt = Date.now()
   entry.aliases = screenAliasesFor(resolved, key)
   if (entry.inflight) return entry.inflight
-  // Chats, bots, and any surface with a session id read via `agent read`.
-  // Remote agent terminals without a session id still try agent list before PTY --screen.
+  // Chats and transcript-backed agents use `agent read`. Pi and a missing
+  // transcript fall through to the live terminal; that is the screen Orca can show.
   const sessionChatId = resolved.chatId || resolved.sessionId || null
   const isBot = Boolean(resolved.botAddress && !resolved.terminalId)
   const isAgentKind = resolved.kind === 'agent' || resolved.kind === 'bot'
-  const useAgentRead = Boolean(sessionChatId || isBot)
+  const useAgentRead = !wantsTerminalScreen(resolved) && Boolean(sessionChatId || isBot)
   const work = useAgentRead
     ? refreshChatScreen(orca, key, entry, { ...resolved, chatId: sessionChatId || resolved.chatId }, opts)
-    : isAgentKind
+    : isAgentKind && !resolved.terminalId
       ? refreshAgentTerminalScreen(orca, key, entry, resolved, opts)
       : doRefreshScreen(orca, resolved.terminalId, entry, resolved.hostId, opts)
   const run = work
@@ -3312,8 +3359,6 @@ async function refreshScreenViaCli(orca, terminalId, entry, environment, opts, h
       : ''
     setScreen(orca, terminalId, entry, `… reading terminal${where}`, 'loading')
   }
-  // Paired servers often lack --screen; skip straight to the stream to avoid a wasted spawn.
-  if (environment) entry.noScreen = true
   const frame = await readScreenFromCli(terminalId, environment, entry, isUrgentRead(entry, opts))
   if (frame.ok) {
     const text = frame.text.trim() ? frame.text : `// no output yet for ${terminalId}`
@@ -3328,9 +3373,13 @@ async function refreshScreenViaCli(orca, terminalId, entry, environment, opts, h
   if (frame.missing) cliDownUntil = Date.now() + CLI_DOWN_BACKOFF_MS
   entry.fails += 1
   entry.nextAt = Date.now() + Math.min(60000, 5000 * 2 ** Math.min(entry.fails - 1, 4))
-  if (environment && (entry.text == null || entry.source === 'empty' || entry.source === 'loading')) {
+  if (
+    environment &&
+    !opts.skipTranscript &&
+    (entry.text == null || entry.source === 'empty' || entry.source === 'loading')
+  ) {
     const sessionId = await lookupSessionIdForTerminal(terminalId, environment, opts)
-    if (sessionId) {
+    if (sessionId && !transcriptMiss.has(String(sessionId))) {
       const chatKey = `chat:${sessionId}`
       const chatEntry = screenEntry(chatKey)
       chatEntry.aliases = screenAliasesFor(
@@ -3342,9 +3391,9 @@ async function refreshScreenViaCli(orca, terminalId, entry, environment, opts, h
         chatKey,
         chatEntry,
         { terminalId, sessionId, chatId: sessionId, hostId: hostHintFromEnv(environment) },
-        { ...opts, force: true }
+        { ...opts, force: true, fromTerminal: true }
       )
-      if (chatEntry.text != null && chatEntry.source !== 'loading') {
+      if (chatEntry.text != null && chatEntry.source !== 'loading' && chatEntry.source !== 'empty') {
         setScreen(orca, terminalId, entry, chatEntry.text, chatEntry.source, chatEntry.state)
         return
       }
@@ -3611,6 +3660,13 @@ async function refreshChatScreen(orca, key, entry, target, opts) {
     { environment, timeoutMs: environment ? 20000 : 10000, lane: screenCliLane, urgent }
   )
   if (!result.ok) {
+    // Pi never has a transcript. A finished remote Claude often has none either.
+    // The live terminal is what Orca can still show.
+    if (!opts.fromTerminal && target.terminalId && isNoTranscriptError(result.error)) {
+      transcriptMiss.add(String(chatId))
+      await paintTerminalInstead(orca, key, entry, target, opts)
+      return
+    }
     fail(result.error || 'agent read failed', result.missing)
     return
   }
@@ -3624,6 +3680,55 @@ async function refreshChatScreen(orca, key, entry, target, opts) {
   const idleStep = Math.min(entry.unchanged, CHAT_IDLE_STEPS_MS.length - 1)
   entry.nextAt =
     Date.now() + (state === 'working' || opts.priority ? CHAT_WORKING_MS : CHAT_IDLE_STEPS_MS[idleStep])
+}
+
+/** When `agent read` has no transcript, show the terminal that session is attached to. */
+async function paintTerminalInstead(orca, key, entry, target, opts) {
+  const terminalId = target.terminalId
+  const environment =
+    environmentForTerminal(terminalId, target.hostId) || environmentForChat(target)
+  const where = environment ? ` on ${hostLabels.get(`runtime:${environment}`) || environment}` : ''
+  if (entry.text == null || entry.source === 'loading' || entry.source === 'empty') {
+    setScreen(orca, key, entry, `… reading terminal${where}`, 'loading')
+  }
+  entry.aliases = screenAliasesFor({ ...target, terminalId }, key)
+  if (!environment && orca.host.has('terminal.read')) {
+    try {
+      const probe = coerceScreenText(
+        await orca.host.call('terminal.read', { terminalId, maxLines: SCREEN_PROBE_LINES })
+      )
+      if (probe && probe.trim()) {
+        const changed = setScreen(orca, key, entry, probe, 'host-stream')
+        entry.fails = 0
+        entry.nextAt = Date.now() + (opts.priority ? 1500 : 4000)
+        if (changed) entry.changedAt = Date.now()
+        return
+      }
+    } catch {
+      /* CLI below still reaches a terminal the host API does not. */
+    }
+  }
+  const frame = await readScreenFromCli(terminalId, environment, entry, true)
+  if (frame.ok && frame.text.trim()) {
+    const changed = setScreen(orca, key, entry, frame.text, frame.source || 'screen')
+    entry.fails = 0
+    entry.unchanged = changed ? 0 : entry.unchanged + 1
+    if (changed) entry.changedAt = Date.now()
+    const step = opts.priority ? 0 : Math.min(entry.unchanged, REMOTE_SCREEN_STEPS_MS.length - 1)
+    entry.nextAt = Date.now() + REMOTE_SCREEN_STEPS_MS[step]
+    return
+  }
+  const who = 'this agent session'
+  const detail = frame.error || 'terminal has no output'
+  setScreen(
+    orca,
+    key,
+    entry,
+    `// cannot read ${who}${where} yet\n// no transcript, and the terminal did not answer\n// ${detail}`,
+    'empty'
+  )
+  entry.fails += 1
+  entry.nextAt = Date.now() + Math.min(60000, 5000 * 2 ** Math.min(entry.fails, 4))
 }
 
 /** A chat as plain text, newest at the bottom, the way a terminal pane reads. */
