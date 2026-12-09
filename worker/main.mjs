@@ -6,7 +6,59 @@ import { spawn } from 'node:child_process'
 
 const LAYOUT_KEY = 'omni.layout'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.3.9'
+const PLUGIN_VERSION = '1.3.10'
+
+/**
+ * Agent ids Orca's host API accepts for launch/resume (plus a few aliases we
+ * normalize). Used when agents.list has not reported yet — common for Codex
+ * until its next turn — so terminal title / agentIdentity still classify.
+ * @see agent.resume in plugin-host-api.md
+ */
+const KNOWN_AGENT_IDS = [
+  'claude',
+  'codebuddy',
+  'codex',
+  'qoder',
+  'qoder-cn',
+  'qwen-code',
+  'gemini',
+  'antigravity',
+  'opencode',
+  'opencode2',
+  'pi',
+  'mimo-code',
+  'droid',
+  'grok',
+  'devin',
+  'omp',
+  'prime-agent',
+  'copilot',
+  'cursor',
+  'kimi',
+  'muse',
+  'zcode',
+  'dsh',
+  'jcode',
+  'kiro',
+  'hermes',
+  'composer',
+  'ollama',
+  'gpt'
+]
+
+const KNOWN_AGENT_IDS_BY_LENGTH = [...KNOWN_AGENT_IDS].sort((a, b) => b.length - a.length)
+
+const AGENT_ALIASES = {
+  'github-copilot': 'copilot',
+  github_copilot: 'copilot',
+  'openai-codex': 'codex',
+  openai: 'codex',
+  'claude-code': 'claude',
+  claude_code: 'claude',
+  'qwen': 'qwen-code',
+  'open-code': 'opencode',
+  'open_code': 'opencode'
+}
 const UI_KEY = 'omni.ui'
 const BORDER_PALETTE = [
   '#3d9cf0',
@@ -918,12 +970,133 @@ function hostMeta(hostId) {
   return { hostId: id, hostKind: 'remote', hostLabel: id }
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** Exact / alias normalize — no fuzzy title matching. */
+function normalizeAgentIdExact(value) {
+  if (value == null) return null
+  const raw = String(value).trim().toLowerCase()
+  if (!raw) return null
+  if (AGENT_ALIASES[raw]) return AGENT_ALIASES[raw]
+  if (KNOWN_AGENT_IDS.includes(raw)) return raw
+  return null
+}
+
+/**
+ * Infer an agent id from identity fields and titles.
+ * Prefers exact ids; falls back to whole-word matches against known agents
+ * (longest first so qoder-cn wins over qoder).
+ */
+function inferAgentId(...parts) {
+  for (const part of parts) {
+    const exact = normalizeAgentIdExact(part)
+    if (exact) return exact
+  }
+  const blob = parts
+    .filter((p) => p != null && String(p).trim())
+    .map((p) => String(p))
+    .join(' · ')
+  if (!blob) return null
+  for (const id of KNOWN_AGENT_IDS_BY_LENGTH) {
+    const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(id)}(?:[^a-z0-9]|$)`, 'i')
+    if (re.test(blob)) return id
+  }
+  return null
+}
+
+/**
+ * Merge agents.list row with terminal.list / CLI row fields.
+ * Codex often missing from agents.list until it reports — agentIdentity/title still count.
+ */
+function resolveSurfaceAgent(term, listedAgent) {
+  const fromList =
+    listedAgent?.agent || listedAgent?.agentKind || listedAgent?.agentId || null
+  const fromTerm =
+    term?.agentIdentity ||
+    term?.agent ||
+    term?.agentKind ||
+    term?.agentType ||
+    term?.agentName ||
+    null
+  const agentId =
+    normalizeAgentIdExact(fromList) ||
+    normalizeAgentIdExact(fromTerm) ||
+    inferAgentId(
+      fromList,
+      fromTerm,
+      listedAgent?.title,
+      term?.paneTitle,
+      term?.title,
+      term?.name,
+      listedAgent?.name
+    )
+  const task = listedAgent?.task
+  const hay = [
+    listedAgent?.title,
+    term?.paneTitle,
+    term?.title,
+    term?.name,
+    agentId,
+    task?.title,
+    listedAgent?.kind
+  ]
+    .filter(Boolean)
+    .join(' ')
+  const botSignal =
+    Boolean(task) ||
+    /\bbot\b/i.test(hay) ||
+    /\bworker\b/i.test(hay) ||
+    String(listedAgent?.kind || '').toLowerCase() === 'bot'
+  return {
+    agentId,
+    title: listedAgent?.title || term?.paneTitle || term?.title || term?.name || null,
+    state: listedAgent?.state || listedAgent?.agentState || null,
+    sessionId: listedAgent?.sessionId || listedAgent?.orcaSessionId || null,
+    taskTitle: task?.title || null,
+    botSignal
+  }
+}
+
+function classifyKindFromResolved(resolved) {
+  if (!resolved) return 'terminal'
+  if (resolved.botSignal) return 'bot'
+  if (resolved.agentId) return 'agent'
+  return 'terminal'
+}
+
+/** @deprecated shape kept for call sites that still pass a raw agents.list row */
 function classifyKind(agent, termTitle) {
-  if (!agent) return 'terminal'
-  const task = agent.task
-  const title = `${agent.title || ''} ${termTitle || ''} ${agent.agent || ''} ${task?.title || ''}`
-  if (task || /\bbot\b/i.test(title) || /worker/i.test(title)) return 'bot'
-  return 'agent'
+  if (!agent && !termTitle) return 'terminal'
+  return classifyKindFromResolved(
+    resolveSurfaceAgent({ title: termTitle }, agent && typeof agent === 'object' ? agent : null)
+  )
+}
+
+function upgradeCatalogSurface(catalog, terminalId, patch) {
+  if (!terminalId) return false
+  const existing = catalog.find((c) => c.terminalId === String(terminalId))
+  if (!existing) return false
+  if (patch.kind && (existing.kind === 'terminal' || patch.kind === 'bot')) {
+    existing.kind = patch.kind
+  }
+  if (patch.agent && !existing.agent) existing.agent = patch.agent
+  if (patch.agent && existing.agent !== patch.agent) {
+    // Prefer a known agent id over a stale/empty value.
+    const next = normalizeAgentIdExact(patch.agent) || patch.agent
+    const prev = normalizeAgentIdExact(existing.agent)
+    if (!prev && next) existing.agent = next
+  }
+  if (patch.agentState && !existing.agentState) existing.agentState = patch.agentState
+  if (patch.sessionId && !existing.sessionId) existing.sessionId = patch.sessionId
+  if (patch.taskTitle && !existing.taskTitle) existing.taskTitle = patch.taskTitle
+  if (patch.label && existing.label === existing.terminalId) existing.label = patch.label
+  if (patch.botAddress) existing.botAddress = existing.botAddress || patch.botAddress
+  if (patch.projectName && (!existing.projectName || existing.projectName === 'CLI worktrees')) {
+    existing.projectName = patch.projectName
+  }
+  return true
 }
 
 async function buildCatalog(orca) {
@@ -1017,20 +1190,21 @@ async function buildCatalog(orca) {
     }
 
     for (const term of terminals) {
-      const agent = agentsByTerminal.get(term.id)
-      const kind = classifyKind(agent, term.title)
+      const listed = agentsByTerminal.get(term.id) || null
+      const resolved = resolveSurfaceAgent(term, listed)
+      const kind = classifyKindFromResolved(resolved)
       seenTerminals.add(term.id)
       catalog.push({
         id: `${ws.id}::${term.id}`,
         workspaceId: ws.id,
         terminalId: term.id,
         kind,
-        label: agent?.title || term.title || term.id,
+        label: resolved.title || term.title || term.id,
         title: term.title || null,
-        agent: agent?.agent || null,
-        agentState: agent?.state || null,
-        sessionId: agent?.sessionId || null,
-        taskTitle: agent?.task?.title || null,
+        agent: resolved.agentId,
+        agentState: resolved.state,
+        sessionId: resolved.sessionId,
+        taskTitle: resolved.taskTitle,
         projectName,
         projectId: ws.projectId || null,
         workspaceName: ws.name,
@@ -1047,18 +1221,19 @@ async function buildCatalog(orca) {
     for (const agent of agents) {
       if (!agent?.terminalId || seenTerminals.has(agent.terminalId)) continue
       seenTerminals.add(agent.terminalId)
-      const kind = classifyKind(agent, agent.title)
+      const resolved = resolveSurfaceAgent({ title: agent.title }, agent)
+      const kind = classifyKindFromResolved(resolved)
       catalog.push({
         id: `${ws.id}::${agent.terminalId}`,
         workspaceId: ws.id,
         terminalId: agent.terminalId,
         kind,
-        label: agent.title || agent.agent || agent.terminalId,
+        label: resolved.title || agent.agent || agent.terminalId,
         title: agent.title || null,
-        agent: agent.agent || null,
-        agentState: agent.state || null,
-        sessionId: agent.sessionId || null,
-        taskTitle: agent.task?.title || null,
+        agent: resolved.agentId,
+        agentState: resolved.state,
+        sessionId: resolved.sessionId,
+        taskTitle: resolved.taskTitle,
         projectName,
         projectId: ws.projectId || null,
         workspaceName: ws.name,
@@ -1398,7 +1573,6 @@ async function ingestWorktreePs(catalog, seenTerminals, warnings, route) {
     if (!terminalId) {
       terminalId = await resolveTerminalForWorktree(wsId, route.cli)
     }
-    if (!terminalId || seenTerminals.has(String(terminalId))) continue
     const addressEnv = row.address?.environment
     const hostId =
       route.hostId !== 'local'
@@ -1409,21 +1583,60 @@ async function ingestWorktreePs(catalog, seenTerminals, warnings, route) {
           (addressEnv && addressEnv !== 'local' ? `runtime:${addressEnv}` : null) ||
           (row.environment && row.environment !== 'local' ? `runtime:${row.environment}` : 'local')
     const host = hostMeta(hostId)
+    const listedHint = {
+      agent: row.agent || row.agentIdentity || null,
+      title: row.name || row.displayName || null,
+      task: row.task || null,
+      state: row.workspaceStatus || row.status || null,
+      sessionId: row.sessionId || null
+    }
+    // worktree ps may embed per-pane agents — prefer the one matching this terminal.
+    if (Array.isArray(row.agents) && row.agents.length) {
+      const match =
+        row.agents.find((a) => a?.terminalId && String(a.terminalId) === String(terminalId)) ||
+        row.agents[0]
+      if (match) {
+        listedHint.agent = match.agent || match.agentIdentity || listedHint.agent
+        listedHint.title = match.title || listedHint.title
+        listedHint.state = match.state || listedHint.state
+        listedHint.sessionId = match.sessionId || match.orcaSessionId || listedHint.sessionId
+        listedHint.task = match.task || listedHint.task
+        if (!terminalId) terminalId = pickTerminalId(match)
+      }
+    }
+    if (!terminalId) continue
+    const resolved = resolveSurfaceAgent(
+      {
+        title: row.name || row.displayName,
+        agentIdentity: row.agentIdentity,
+        agent: row.agent
+      },
+      listedHint
+    )
+    const kind = classifyKindFromResolved(resolved)
+    if (seenTerminals.has(String(terminalId))) {
+      upgradeCatalogSurface(catalog, terminalId, {
+        kind,
+        agent: resolved.agentId,
+        agentState: resolved.state,
+        sessionId: resolved.sessionId,
+        taskTitle: resolved.taskTitle,
+        label: resolved.title || row.name || row.displayName
+      })
+      continue
+    }
     seenTerminals.add(String(terminalId))
     catalog.push({
       id: `${wsId}::${terminalId}`,
       workspaceId: wsId,
       terminalId: String(terminalId),
-      kind: classifyKind(
-        { agent: row.agent, title: row.name, task: row.task },
-        row.name || row.displayName || ''
-      ),
-      label: row.name || row.displayName || String(terminalId),
+      kind,
+      label: resolved.title || row.name || row.displayName || String(terminalId),
       title: row.comment || null,
-      agent: row.agent || null,
-      agentState: row.workspaceStatus || row.status || null,
-      sessionId: row.sessionId || null,
-      taskTitle: null,
+      agent: resolved.agentId,
+      agentState: resolved.state || row.workspaceStatus || row.status || null,
+      sessionId: resolved.sessionId,
+      taskTitle: resolved.taskTitle,
       projectName: row.project || row.repo || 'CLI worktrees',
       projectId: row.repoId || null,
       workspaceName: row.name || row.displayName || wsId,
@@ -1447,7 +1660,27 @@ async function ingestAgentList(catalog, seenTerminals, warnings, route) {
   for (const agent of agents) {
     count += 1
     const tid = pickTerminalId(agent)
-    if (!tid || seenTerminals.has(String(tid))) continue
+    if (!tid) continue
+    const resolved = resolveSurfaceAgent(
+      {
+        title: agent.title || agent.name,
+        agentIdentity: agent.agentIdentity,
+        agent: agent.agent || agent.name
+      },
+      agent
+    )
+    const kind = classifyKindFromResolved(resolved)
+    if (seenTerminals.has(String(tid))) {
+      upgradeCatalogSurface(catalog, tid, {
+        kind,
+        agent: resolved.agentId,
+        agentState: resolved.state,
+        sessionId: resolved.sessionId,
+        taskTitle: resolved.taskTitle,
+        label: resolved.title || agent.title || agent.name
+      })
+      continue
+    }
     const wsId = agent.workspaceId || agent.worktreeId || agent.workspace?.id || null
     const host = hostMeta(route.hostId)
     seenTerminals.add(String(tid))
@@ -1455,13 +1688,13 @@ async function ingestAgentList(catalog, seenTerminals, warnings, route) {
       id: `${wsId || route.key}::${tid}`,
       workspaceId: wsId,
       terminalId: String(tid),
-      kind: classifyKind(agent, agent.title || agent.name || ''),
-      label: agent.title || agent.name || agent.agent || String(tid),
+      kind,
+      label: resolved.title || agent.title || agent.name || resolved.agentId || String(tid),
       title: agent.title || null,
-      agent: agent.agent || agent.name || null,
-      agentState: agent.state || null,
-      sessionId: agent.sessionId || agent.orcaSessionId || null,
-      taskTitle: agent.task?.title || null,
+      agent: resolved.agentId,
+      agentState: resolved.state,
+      sessionId: resolved.sessionId,
+      taskTitle: resolved.taskTitle,
       projectName: agent.project || agent.repo || route.label,
       projectId: null,
       workspaceName: agent.workspaceName || agent.worktreeName || wsId || route.label,

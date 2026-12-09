@@ -776,14 +776,37 @@ function agentShortName(agent) {
   const raw = String(agent || '').trim()
   if (!raw) return null
   const a = raw.toLowerCase()
-  if (a.includes('claude')) return 'claude'
-  if (a.includes('codex')) return 'codex'
-  if (a.includes('copilot') || a.includes('github')) return 'copilot'
-  if (a.includes('gemini')) return 'gemini'
-  if (a.includes('cursor')) return 'cursor'
-  if (a.includes('gpt') || a.includes('openai')) return 'gpt'
-  if (a.includes('ollama')) return 'ollama'
-  if (a.includes('composer')) return 'composer'
+  const known = [
+    'claude',
+    'codex',
+    'copilot',
+    'gemini',
+    'cursor',
+    'composer',
+    'codebuddy',
+    'qoder-cn',
+    'qoder',
+    'qwen-code',
+    'opencode2',
+    'opencode',
+    'antigravity',
+    'mimo-code',
+    'prime-agent',
+    'hermes',
+    'devin',
+    'grok',
+    'kimi',
+    'muse',
+    'kiro',
+    'droid',
+    'ollama',
+    'gpt'
+  ]
+  for (const id of known) {
+    if (a === id || a.includes(id)) return id
+  }
+  if (a.includes('github')) return 'copilot'
+  if (a.includes('openai')) return 'codex'
   return raw.split(/[\s/_-]+/)[0].slice(0, 12)
 }
 
@@ -798,7 +821,23 @@ function agentGlyph(agent) {
     cursor: 'Cu',
     gpt: 'G',
     ollama: 'Ol',
-    composer: 'Co'
+    composer: 'Co',
+    codebuddy: 'Cb',
+    qoder: 'Qd',
+    'qoder-cn': 'Qd',
+    'qwen-code': 'Qw',
+    opencode: 'Oc',
+    opencode2: 'Oc',
+    antigravity: 'Ag',
+    'mimo-code': 'Mm',
+    'prime-agent': 'Pr',
+    hermes: 'He',
+    devin: 'Dv',
+    grok: 'Gk',
+    kimi: 'Km',
+    muse: 'Mu',
+    kiro: 'Ki',
+    droid: 'Dr'
   }
   return map[short] || short.slice(0, 2).replace(/^./, (c) => c.toUpperCase())
 }
@@ -807,16 +846,17 @@ function surfaceBadge(item) {
   if (item?.kind === 'bot') {
     return { glyph: 'B', className: 'bot', title: item.botAddress || item.label || 'Bot' }
   }
-  if (item?.kind === 'terminal') {
-    return { glyph: 'T', className: 'terminal', title: 'Terminal' }
-  }
+  // Prefer harness badge even if kind was still "terminal" before reclassify.
   const short = agentShortName(item?.agent)
-  const glyph = agentGlyph(item?.agent) || 'A'
-  return {
-    glyph,
-    className: short ? `agent agent-${short}` : 'agent',
-    title: item?.agent || 'Agent'
+  if (short || item?.kind === 'agent') {
+    const glyph = agentGlyph(item?.agent) || 'A'
+    return {
+      glyph,
+      className: short ? `agent agent-${short}` : 'agent',
+      title: item?.agent || 'Agent'
+    }
   }
+  return { glyph: 'T', className: 'terminal', title: 'Terminal' }
 }
 
 /** Live source line — survives nickname renames. */
@@ -2093,10 +2133,20 @@ function syncBindingsFromCatalog() {
     if (!pane.binding?.terminalId) return pane
     const match = state.catalog.find((c) => c.terminalId === pane.binding.terminalId)
     if (!match) return pane
+    const matchedKind = match.kind === 'workspace' ? pane.binding.kind : match.kind
+    const nextKind =
+      matchedKind &&
+      (pane.binding.kind === 'terminal' ||
+        matchedKind === 'bot' ||
+        matchedKind === pane.binding.kind ||
+        (pane.binding.kind === 'agent' && matchedKind === 'agent'))
+        ? matchedKind
+        : pane.binding.kind
     const nextBinding = {
       ...pane.binding,
+      kind: nextKind,
       label: match.label || pane.binding.label,
-      agent: match.agent,
+      agent: match.agent || pane.binding.agent,
       agentState: match.agentState,
       projectName: match.projectName,
       workspaceName: match.workspaceName,
@@ -2106,7 +2156,6 @@ function syncBindingsFromCatalog() {
       branch: match.branch,
       sessionId: match.sessionId,
       taskTitle: match.taskTitle,
-      kind: match.kind === 'workspace' ? pane.binding.kind : match.kind,
       // Live match clears stale — keep title/color/binding otherwise.
       stale: { status: 'ok', reason: null, candidates: [] }
     }
@@ -2115,6 +2164,7 @@ function syncBindingsFromCatalog() {
       nextBinding.agent === pane.binding.agent &&
       nextBinding.agentState === pane.binding.agentState &&
       nextBinding.hostLabel === pane.binding.hostLabel &&
+      nextBinding.kind === pane.binding.kind &&
       pane.binding.stale?.status === 'ok'
     ) {
       return pane
