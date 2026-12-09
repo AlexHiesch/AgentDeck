@@ -70,7 +70,7 @@ Community plugins list automatically — no PR to `stablyai/orca-plugins`.
 
 1. Public GitHub repo with `orca-plugin.json` at the root (this one)
 2. Add the GitHub topic **`orca-plugin`**
-3. Push a version tag: `git tag v1.4.4 && git push origin v1.4.4`
+3. Push a version tag: `git tag v1.4.5 && git push origin v1.4.5`
 4. Check status: https://orca.dev/plugins/AlexHiesch/orca-omniview
 
 ## License

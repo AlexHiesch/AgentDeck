@@ -577,15 +577,15 @@ function screenTarget(binding) {
     )
     if (row?.chatId) chatId = row.chatId
   }
-  return {
-    terminalId: binding.terminalId || undefined,
-    chatId,
-    sessionId,
-    botAddress: binding.botAddress || undefined,
-    botOn: binding.botOn || undefined,
-    hostId: binding.hostId || undefined,
-    kind: binding.kind || undefined
-  }
+  const target = {}
+  if (binding.terminalId) target.terminalId = String(binding.terminalId)
+  if (chatId) target.chatId = String(chatId)
+  if (sessionId) target.sessionId = String(sessionId)
+  if (binding.botAddress) target.botAddress = String(binding.botAddress)
+  if (binding.botOn) target.botOn = String(binding.botOn)
+  if (binding.hostId) target.hostId = String(binding.hostId)
+  if (binding.kind) target.kind = String(binding.kind)
+  return target
 }
 
 /** A conversation rather than a terminal: chat agent, named terminal session, or bot. */
@@ -2617,15 +2617,26 @@ function shortHost(host) {
   return `${s.slice(0, 8)}…${s.slice(-6)}`
 }
 
+/**
+ * Orca checks plugin.request input with a JSON schema. `undefined` fields
+ * (and NaN) fail that check as `invalid_params: input: Invalid input` before
+ * the worker runs, which leaves every pane stuck.
+ */
+function toJsonInput(value) {
+  if (value == null) return {}
+  return JSON.parse(JSON.stringify(value))
+}
+
 async function request(name, input, timeoutMs = 30000) {
   state.busy = true
+  const body = toJsonInput(input)
   try {
     if (orca.plugin?.request) {
-      return await orca.plugin.request(name, input || {}, { timeoutMs })
+      return await orca.plugin.request(name, body, { timeoutMs })
     }
     const result = await orca.host.call('plugin.request', {
       name,
-      input: input || {},
+      input: body,
       timeoutMs
     })
     return result?.output ?? result
