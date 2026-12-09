@@ -745,13 +745,20 @@ function renderRail() {
 
 function renderSurfaceCard(item) {
   const needs = item.agentState === 'blocked' || item.agentState === 'waiting'
-  const sub = [item.workspaceName, item.branch, item.agent || item.taskTitle]
+  const agent = agentShortName(item.agent)
+  const sub = [agent, item.workspaceName, item.branch, item.taskTitle]
     .filter(Boolean)
+    .filter((part, i, arr) => arr.indexOf(part) === i)
     .join(' · ')
   const bindable = Boolean(item.terminalId)
   if (!bindable) return ''
-  return `<button class="surface" draggable="true" data-id="${escapeAttr(item.id)}" type="button" title="Drag onto a pane">
-    <span class="kind ${escapeAttr(item.kind)}">${kindGlyph(item.kind)}</span>
+  const badge = surfaceBadge(item)
+  return `<button class="surface" draggable="true" data-id="${escapeAttr(item.id)}" type="button" title="${escapeAttr(
+    `${item.label} · ${badge.title}`
+  )}">
+    <span class="kind ${escapeAttr(badge.className)}" title="${escapeAttr(badge.title)}">${escapeHtml(
+      badge.glyph
+    )}</span>
     <span class="surface-meta">
       <span class="surface-label">${escapeHtml(item.label)}</span>
       <span class="surface-sub">${escapeHtml(sub)}</span>
@@ -759,15 +766,87 @@ function renderSurfaceCard(item) {
     ${
       needs
         ? '<span class="badge needs">needs you</span>'
-        : `<span class="badge">${escapeHtml(item.kind)}</span>`
+        : `<span class="badge">${escapeHtml(agent || item.kind)}</span>`
     }
   </button>`
 }
 
-function kindGlyph(kind) {
-  if (kind === 'agent') return 'A'
-  if (kind === 'bot') return 'B'
-  return 'T'
+/** Normalize harness id for badges / identity (claude, codex, …). */
+function agentShortName(agent) {
+  const raw = String(agent || '').trim()
+  if (!raw) return null
+  const a = raw.toLowerCase()
+  if (a.includes('claude')) return 'claude'
+  if (a.includes('codex')) return 'codex'
+  if (a.includes('copilot') || a.includes('github')) return 'copilot'
+  if (a.includes('gemini')) return 'gemini'
+  if (a.includes('cursor')) return 'cursor'
+  if (a.includes('gpt') || a.includes('openai')) return 'gpt'
+  if (a.includes('ollama')) return 'ollama'
+  if (a.includes('composer')) return 'composer'
+  return raw.split(/[\s/_-]+/)[0].slice(0, 12)
+}
+
+function agentGlyph(agent) {
+  const short = agentShortName(agent)
+  if (!short) return null
+  const map = {
+    claude: 'Cl',
+    codex: 'Cx',
+    copilot: 'Cp',
+    gemini: 'Ge',
+    cursor: 'Cu',
+    gpt: 'G',
+    ollama: 'Ol',
+    composer: 'Co'
+  }
+  return map[short] || short.slice(0, 2).replace(/^./, (c) => c.toUpperCase())
+}
+
+function surfaceBadge(item) {
+  if (item?.kind === 'bot') {
+    return { glyph: 'B', className: 'bot', title: item.botAddress || item.label || 'Bot' }
+  }
+  if (item?.kind === 'terminal') {
+    return { glyph: 'T', className: 'terminal', title: 'Terminal' }
+  }
+  const short = agentShortName(item?.agent)
+  const glyph = agentGlyph(item?.agent) || 'A'
+  return {
+    glyph,
+    className: short ? `agent agent-${short}` : 'agent',
+    title: item?.agent || 'Agent'
+  }
+}
+
+/** Live source line — survives nickname renames. */
+function paneIdentityText(binding) {
+  if (!binding) return ''
+  const parts = [
+    agentShortName(binding.agent) ||
+      (binding.kind === 'bot' ? 'bot' : binding.kind === 'terminal' ? 'term' : binding.kind),
+    binding.label && binding.label !== binding.workspaceName ? binding.label : null,
+    binding.workspaceName,
+    binding.branch,
+    binding.hostKind && binding.hostKind !== 'local'
+      ? shortHost(binding.hostLabel || binding.hostId)
+      : null
+  ].filter(Boolean)
+  // De-dupe adjacent repeats (label often equals workspaceName).
+  const out = []
+  for (const part of parts) {
+    if (out[out.length - 1] !== part) out.push(part)
+  }
+  return out.join(' · ')
+}
+
+function paneDisplayTitle(pane) {
+  const binding = pane?.binding
+  return (
+    (pane?.title && String(pane.title).trim()) ||
+    binding?.label ||
+    (binding ? `${binding.kind} · ${binding.workspaceName || binding.workspaceId}` : 'Pane')
+  )
 }
 
 function remountGridDom() {
@@ -818,13 +897,15 @@ function renderPaneShell(pane) {
   const selected = state.selectedPaneIds.has(pane.id)
   const status = paneRunStatus(pane)
   const stale = binding?.stale?.status && binding.stale.status !== 'ok' ? binding.stale : null
-  const title =
-    pane.title ||
-    binding?.label ||
-    (binding ? `${binding.kind} · ${binding.workspaceName || binding.workspaceId}` : 'Pane')
+  const title = paneDisplayTitle(pane)
+  const identity = paneIdentityText(binding)
+  const badge = binding ? surfaceBadge(binding) : null
   const harness = binding?.agent || ''
   const host = binding?.hostLabel || binding?.hostId || ''
   const liveTerminal = Boolean(binding?.terminalId) && !stale
+  const nicknamed =
+    Boolean(pane.title && String(pane.title).trim()) &&
+    pane.title.trim() !== (binding?.label || '').trim()
 
   return `<section class="pane ${selected ? 'selected' : ''} status-${status.key} ${
     stale ? 'stale' : ''
@@ -834,7 +915,29 @@ function renderPaneShell(pane) {
       <button class="swatch" type="button" title="Border color" style="background:${escapeAttr(
         pane.borderColor
       )}"></button>
-      <input class="pane-title" value="${escapeAttr(title)}" placeholder="Custom title" />
+      ${
+        badge
+          ? `<span class="pane-badge kind ${escapeAttr(badge.className)}" title="${escapeAttr(
+              badge.title
+            )}">${escapeHtml(badge.glyph)}</span>`
+          : ''
+      }
+      <div class="pane-titles">
+        <input class="pane-title" value="${escapeAttr(title)}" placeholder="Nickname (source stays below)" title="${escapeAttr(
+          nicknamed
+            ? `Nickname “${title}” — source: ${identity || binding?.label || 'bound surface'}`
+            : identity
+              ? `Follows source · ${identity}`
+              : 'Custom pane nickname'
+        )}" />
+        ${
+          identity
+            ? `<div class="pane-identity" title="${escapeAttr(
+                `Live binding · ${identity}`
+              )}">${escapeHtml(identity)}</div>`
+            : ''
+        }
+      </div>
       <div class="pane-actions">
         ${
           binding
@@ -845,7 +948,6 @@ function renderPaneShell(pane) {
               )}</span></span>`
             : ''
         }
-        ${harness ? `<span class="harness-chip" title="Agent harness">${escapeHtml(harness)}</span>` : ''}
         ${host ? `<span class="host-chip dense-hide" title="Host">${escapeHtml(shortHost(host))}</span>` : ''}
         <button class="icon-btn" type="button" data-action="focus" title="Focus terminal (keep OmniView)" ${
           liveTerminal ? '' : 'disabled'
@@ -860,8 +962,8 @@ function renderPaneShell(pane) {
           : liveTerminal
             ? `<div class="term">
                <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="term-label">${escapeHtml(
-                 binding.kind
-               )}${harness ? ` · ${escapeHtml(harness)}` : ''}</span></div>
+                 agentShortName(harness) || binding.kind
+               )}${identity ? ` · ${escapeHtml(binding.workspaceName || binding.label || '')}` : ''}</span></div>
                <pre class="screen" data-terminal-id="${escapeAttr(
                  binding.terminalId
                )}">… waiting for output</pre>
@@ -875,7 +977,7 @@ function renderPaneShell(pane) {
             : binding
               ? `<div class="empty">
                    <strong>Bound, waiting for a terminal</strong>
-                   <span>${escapeHtml(binding.label || binding.workspaceName || 'Surface')}</span>
+                   <span>${escapeHtml(identity || binding.label || binding.workspaceName || 'Surface')}</span>
                  </div>`
               : `<div class="empty">
                <strong>Drop a surface here</strong>
@@ -950,7 +1052,16 @@ function wirePaneNode(node) {
   })
 
   node.querySelector('.pane-title')?.addEventListener('change', (event) => {
-    updatePane(paneId, { title: event.target.value }, { remount: false })
+    // Empty / whitespace nickname → follow live binding label again.
+    const next = String(event.target.value || '').trim()
+    updatePane(paneId, { title: next }, { remount: false })
+    // Reflect resolved display title immediately (may fall back to binding.label).
+    const pane = state.layout?.panes.find((p) => p.id === paneId)
+    if (pane && document.activeElement !== event.target) {
+      event.target.value = paneDisplayTitle(pane)
+    } else if (pane && !next) {
+      event.target.value = paneDisplayTitle(pane)
+    }
   })
 
   node.querySelector('.swatch')?.addEventListener('click', (event) => {
@@ -1153,15 +1264,32 @@ function patchPaneChrome() {
     }
     const check = node.querySelector('.pane-check')
     if (check) check.checked = state.selectedPaneIds.has(pane.id)
+    const badge = node.querySelector('.pane-badge')
+    if (badge && pane.binding) {
+      const next = surfaceBadge(pane.binding)
+      badge.className = `pane-badge kind ${next.className}`
+      badge.title = next.title
+      badge.textContent = next.glyph
+    }
+    const identity = node.querySelector('.pane-identity')
+    const identityText = paneIdentityText(pane.binding)
+    if (identity) {
+      identity.textContent = identityText
+      identity.title = identityText ? `Live binding · ${identityText}` : ''
+      identity.hidden = !identityText
+    }
     const title = node.querySelector('.pane-title')
     if (title && document.activeElement !== title) {
-      const expected =
-        pane.title ||
-        pane.binding?.label ||
-        (pane.binding
-          ? `${pane.binding.kind} · ${pane.binding.workspaceName || pane.binding.workspaceId}`
-          : 'Pane')
+      const expected = paneDisplayTitle(pane)
       if (title.value !== expected) title.value = expected
+      const nicknamed =
+        Boolean(pane.title && String(pane.title).trim()) &&
+        pane.title.trim() !== (pane.binding?.label || '').trim()
+      title.title = nicknamed
+        ? `Nickname “${expected}” — source: ${identityText || pane.binding?.label || 'bound surface'}`
+        : identityText
+          ? `Follows source · ${identityText}`
+          : 'Custom pane nickname'
     }
   }
 }
@@ -1637,7 +1765,8 @@ function bindSurfaceToPane(paneId, item) {
         botAddress: item.botAddress || null,
         stale: null
       },
-      title: item.label
+      // Empty nickname → title follows live binding.label; identity line keeps agent/workspace.
+      title: ''
     },
     { remount: true, persist: 'flush' }
   )

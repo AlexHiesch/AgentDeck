@@ -460,18 +460,56 @@ select {
 }
 
 .kind {
-  width: 18px;
+  width: 22px;
   height: 18px;
   border-radius: 4px;
   display: grid;
   place-items: center;
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 700;
+  letter-spacing: 0.02em;
   color: #0b1220;
+  flex: 0 0 auto;
 }
 
 .kind.agent {
   background: #3d9cf0;
+}
+
+.kind.agent-claude {
+  background: #d97757;
+  color: #1a0f0c;
+}
+
+.kind.agent-codex {
+  background: #6ee7b7;
+  color: #06281c;
+}
+
+.kind.agent-copilot {
+  background: #7c9cff;
+  color: #0b1220;
+}
+
+.kind.agent-gemini {
+  background: #8ab4f8;
+  color: #0b1220;
+}
+
+.kind.agent-cursor {
+  background: #e8ecef;
+  color: #111827;
+}
+
+.kind.agent-gpt,
+.kind.agent-openai {
+  background: #a7f3d0;
+  color: #064e3b;
+}
+
+.kind.agent-composer {
+  background: #c4b5fd;
+  color: #1e1b4b;
 }
 
 .kind.bot {
@@ -484,6 +522,10 @@ select {
 
 .kind.workspace {
   background: #94a3b8;
+}
+
+.pane-badge {
+  align-self: center;
 }
 
 .surface-meta {
@@ -685,14 +727,24 @@ body.dense .pane-compose {
   background-clip: padding-box;
 }
 
-.pane-title {
+.pane-titles {
   flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  justify-content: center;
+}
+
+.pane-title {
+  width: 100%;
   min-width: 0;
   border: 0;
   background: transparent;
-  padding: 2px 4px;
+  padding: 1px 4px;
   font-weight: 600;
   border-radius: 4px;
+  line-height: 1.2;
 }
 
 .pane-title:focus {
@@ -700,9 +752,26 @@ body.dense .pane-compose {
   background: color-mix(in srgb, var(--omni-bg) 60%, transparent);
 }
 
+.pane-identity {
+  padding: 0 4px 1px;
+  font-size: 9.5px;
+  line-height: 1.2;
+  color: var(--omni-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.92;
+}
+
+body.dense .pane-identity {
+  font-size: 9px;
+}
+
 .pane-actions {
   display: flex;
+  align-items: center;
   gap: 2px;
+  flex: 0 0 auto;
 }
 
 .icon-btn {
