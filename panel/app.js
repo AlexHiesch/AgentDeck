@@ -33,10 +33,18 @@ const state = {
   sessionBusy: false,
   wiredGrid: false,
   sessionsWired: false,
-  /** Manual text zoom percent (70–150). Combined with auto density for large grids. */
+  /** Manual text zoom percent (50–160). Combined with auto density for large grids. */
   textZoom: 100,
   /** terminalId → { fingerprint, changedAt, quietAt } for activity signals */
-  activity: {}
+  activity: {},
+  /** paneId → prior compose lines (newest last) */
+  composeHistory: {},
+  /** paneId → index while browsing history (-1 = drafting) */
+  composeHistIdx: {},
+  /** paneId → draft text saved while browsing history */
+  composeDraft: {},
+  /** sessionId → last known full layout for instant tab switches */
+  sessionLayouts: {}
 }
 
 let pollTimer = null
@@ -268,8 +276,9 @@ function wireSessionChrome() {
       applySessionResult(result)
       state.dirty = false
       state.selectedPaneIds.clear()
+      pruneScreensToLayout()
       render(true)
-      await refreshScreens({ remount: false })
+      void refreshScreens({ remount: false })
     })
   })
 
@@ -281,8 +290,9 @@ function wireSessionChrome() {
       applySessionResult(result)
       state.dirty = false
       state.selectedPaneIds.clear()
+      pruneScreensToLayout()
       render(true)
-      await refreshScreens({ remount: false })
+      void refreshScreens({ remount: false })
     })
   })
 
@@ -328,8 +338,9 @@ function wireSessionChrome() {
       applySessionResult(result)
       state.dirty = false
       state.selectedPaneIds.clear()
+      pruneScreensToLayout()
       render(true)
-      await refreshScreens({ remount: false })
+      void refreshScreens({ remount: false })
     })
   })
 }
@@ -462,6 +473,7 @@ function closeSessionModal(value) {
 function applySnapshot(snapshot) {
   state.layout = snapshot.layout
   state.store = snapshot.store || null
+  rememberActiveLayout()
   state.catalog = snapshot.catalog || []
   state.meta = snapshot.meta || null
   state.attention = snapshot.attention || {}
@@ -474,14 +486,39 @@ function applySnapshot(snapshot) {
   }
   state.error = null
   if (el.liveToggle) el.liveToggle.checked = state.liveFleet
-  const versionEl = document.getElementById('plugin-version')
-  if (versionEl) {
-    versionEl.textContent = snapshot.version ? `v${snapshot.version}` : ''
-    versionEl.title = snapshot.version
-      ? `OmniView plugin v${snapshot.version}`
-      : 'Plugin version'
-  }
+  setPluginVersion(snapshot.version)
   applyTextZoom()
+}
+
+function setPluginVersion(version) {
+  const versionEl = document.getElementById('plugin-version')
+  if (!versionEl) return
+  const fallback = String(versionEl.textContent || '').replace(/^v/, '').trim()
+  const v = String(version || fallback || '').trim()
+  if (!v || v === '…' || v === '...') return
+  versionEl.textContent = v.startsWith('v') ? v : `v${v}`
+  versionEl.title = `OmniView plugin ${versionEl.textContent}`
+}
+
+function rememberActiveLayout() {
+  const id = activeSessionId()
+  if (!id || !state.layout) return
+  state.sessionLayouts[id] = cloneLayout(state.layout)
+}
+
+function cloneLayout(layout) {
+  return JSON.parse(JSON.stringify(layout))
+}
+
+function pruneScreensToLayout() {
+  const keep = new Set(
+    (state.layout?.panes || []).map((p) => p.binding?.terminalId).filter(Boolean)
+  )
+  const next = {}
+  for (const [id, screen] of Object.entries(state.screens || {})) {
+    if (keep.has(id)) next[id] = screen
+  }
+  state.screens = next
 }
 
 function wireZoomChrome() {
@@ -512,7 +549,7 @@ function wireZoomChrome() {
 function clampZoom(value) {
   const n = Number(value)
   if (!Number.isFinite(n)) return 100
-  return Math.min(150, Math.max(70, Math.round(n)))
+  return Math.min(160, Math.max(50, Math.round(n)))
 }
 
 function bumpTextZoom(delta) {
@@ -548,6 +585,7 @@ async function persistUiPrefs() {
 function applySessionResult(result) {
   if (result?.layout) state.layout = result.layout
   if (result?.store) state.store = result.store
+  rememberActiveLayout()
 }
 
 function render(remountGrid) {
@@ -593,13 +631,25 @@ function renderSessions() {
       const current = activeSessionId()
       if (!id || id === current) return
       void runSessionOp(async () => {
+        rememberActiveLayout()
+        // Paint cached board immediately so the tab feels instant.
+        if (state.sessionLayouts[id]) {
+          state.layout = cloneLayout(state.sessionLayouts[id])
+          if (state.store) state.store = { ...state.store, activeSessionId: id }
+          state.selectedPaneIds.clear()
+          pruneScreensToLayout()
+          render(true)
+          applyTextZoom()
+        }
         const result = await request('omni.switchSession', { id })
         applySessionResult(result)
         state.dirty = false
         state.selectedPaneIds.clear()
+        pruneScreensToLayout()
         render(true)
         applyTextZoom()
-        await refreshScreens({ remount: false })
+        // Screen reads are slow — never hold the session busy spinner for them.
+        void refreshScreens({ remount: false })
       })
     })
   }
@@ -784,14 +834,17 @@ function renderPaneShell(pane) {
       <button class="swatch" type="button" title="Border color" style="background:${escapeAttr(
         pane.borderColor
       )}"></button>
-      <span class="run-led" title="${escapeAttr(status.title)}" aria-label="${escapeAttr(
-        status.title
-      )}"></span>
       <input class="pane-title" value="${escapeAttr(title)}" placeholder="Custom title" />
       <div class="pane-actions">
-        <span class="run-chip ${escapeAttr(status.key)}" title="${escapeAttr(status.title)}">${escapeHtml(
-          status.label
-        )}</span>
+        ${
+          binding
+            ? `<span class="run-status" title="${escapeAttr(status.title)}" aria-label="${escapeAttr(
+                status.title
+              )}"><span class="run-dot" aria-hidden="true"></span><span class="run-text">${escapeHtml(
+                status.label
+              )}</span></span>`
+            : ''
+        }
         ${harness ? `<span class="harness-chip" title="Agent harness">${escapeHtml(harness)}</span>` : ''}
         ${host ? `<span class="host-chip dense-hide" title="Host">${escapeHtml(shortHost(host))}</span>` : ''}
         <button class="icon-btn" type="button" data-action="focus" title="Focus terminal (keep OmniView)" ${
@@ -935,6 +988,12 @@ function wirePaneNode(node) {
 
   const compose = node.querySelector('.compose-input')
   compose?.addEventListener('keydown', async (event) => {
+    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      if (navigateComposeHistory(paneId, compose, event.key === 'ArrowUp' ? -1 : 1)) {
+        event.preventDefault()
+      }
+      return
+    }
     if (event.key !== 'Enter' || event.shiftKey) return
     event.preventDefault()
     await sendFromCompose(paneId, compose)
@@ -948,6 +1007,13 @@ function wirePaneNode(node) {
       patchPaneChrome()
     }
   })
+  compose?.addEventListener('input', () => {
+    // Typing while browsing history exits history mode and keeps the draft.
+    if ((state.composeHistIdx[paneId] ?? -1) >= 0) {
+      state.composeHistIdx[paneId] = -1
+      state.composeDraft[paneId] = compose.value
+    }
+  })
 
   node.querySelector('[data-action="send"]')?.addEventListener('click', async (event) => {
     event.stopPropagation()
@@ -956,12 +1022,62 @@ function wirePaneNode(node) {
   })
 }
 
+function pushComposeHistory(paneId, text) {
+  const line = String(text || '')
+  if (!line.trim()) return
+  const hist = state.composeHistory[paneId] || []
+  if (hist[hist.length - 1] === line) {
+    state.composeHistIdx[paneId] = -1
+    state.composeDraft[paneId] = ''
+    return
+  }
+  hist.push(line)
+  if (hist.length > 80) hist.splice(0, hist.length - 80)
+  state.composeHistory[paneId] = hist
+  state.composeHistIdx[paneId] = -1
+  state.composeDraft[paneId] = ''
+}
+
+/** @returns {boolean} true when the key should be consumed */
+function navigateComposeHistory(paneId, compose, direction) {
+  const hist = state.composeHistory[paneId] || []
+  if (!hist.length) return false
+  let idx = state.composeHistIdx[paneId] ?? -1
+  // Only steal Up when caret is at start (or empty), so mid-line edits still work.
+  if (direction < 0 && idx < 0) {
+    const atStart = compose.selectionStart === 0 && compose.selectionEnd === 0
+    if (!atStart && compose.value) return false
+    state.composeDraft[paneId] = compose.value
+  }
+  if (direction < 0) {
+    if (idx < 0) idx = hist.length - 1
+    else if (idx > 0) idx -= 1
+    else return true
+  } else {
+    if (idx < 0) return false
+    if (idx >= hist.length - 1) {
+      state.composeHistIdx[paneId] = -1
+      compose.value = state.composeDraft[paneId] || ''
+      const len = compose.value.length
+      compose.setSelectionRange(len, len)
+      return true
+    }
+    idx += 1
+  }
+  state.composeHistIdx[paneId] = idx
+  compose.value = hist[idx] || ''
+  const len = compose.value.length
+  compose.setSelectionRange(len, len)
+  return true
+}
+
 async function sendFromCompose(paneId, compose) {
   const pane = state.layout?.panes.find((p) => p.id === paneId)
   const terminalId = pane?.binding?.terminalId
   if (!terminalId) return
   const text = compose.value
   if (!text) return
+  pushComposeHistory(paneId, text)
   compose.value = ''
   try {
     const result = await request('omni.send', { terminalId, text, enter: true })
@@ -1028,16 +1144,12 @@ function patchPaneChrome() {
       swatch.style.background = pane.borderColor
       swatch.title = `Border color ${pane.borderColor}`
     }
-    const led = node.querySelector('.run-led')
-    if (led) {
-      led.title = status.title
-      led.setAttribute('aria-label', status.title)
-    }
-    const chip = node.querySelector('.run-chip')
-    if (chip) {
-      chip.className = `run-chip ${status.key}`
-      chip.textContent = status.label
-      chip.title = status.title
+    const runStatus = node.querySelector('.run-status')
+    if (runStatus) {
+      runStatus.title = status.title
+      runStatus.setAttribute('aria-label', status.title)
+      const text = runStatus.querySelector('.run-text')
+      if (text) text.textContent = status.label
     }
     const check = node.querySelector('.pane-check')
     if (check) check.checked = state.selectedPaneIds.has(pane.id)

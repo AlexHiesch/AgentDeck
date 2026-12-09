@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "omniview",
   "name": "OmniView",
-  "version": "1.3.6",
+  "version": "1.3.7",
   "description": "Cross-worktree command center: mosaic up to 16 live agents, bots, and terminals from local and remote hosts into saved OmniView sessions.",
   "author": {
     "name": "Alex Hiesch",
