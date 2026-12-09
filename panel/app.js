@@ -548,8 +548,10 @@ function cloneLayout(layout) {
 /** What a pane reads: a terminal, a chat, or a bot (its Home Chat). Matches the worker's key. */
 function screenKey(binding) {
   if (!binding) return null
-  if (binding.terminalId) return String(binding.terminalId)
+  // Named agent sessions use the transcript key (agent read), same as the worker.
   if (binding.chatId) return `chat:${binding.chatId}`
+  if (binding.sessionId) return `chat:${binding.sessionId}`
+  if (binding.terminalId) return String(binding.terminalId)
   if (binding.kind === 'bot' && binding.botAddress) {
     return `bot:${binding.botOn || 'local'}:${binding.botAddress}`
   }
@@ -560,15 +562,18 @@ function screenTarget(binding) {
   return {
     terminalId: binding.terminalId || undefined,
     chatId: binding.chatId || undefined,
+    sessionId: binding.sessionId || undefined,
     botAddress: binding.botAddress || undefined,
     botOn: binding.botOn || undefined,
     hostId: binding.hostId || undefined
   }
 }
 
-/** A conversation rather than a terminal: an agent started as a chat, or a bot. */
+/** A conversation rather than a terminal: chat agent, named terminal session, or bot. */
 function isChatBinding(binding) {
-  return Boolean(binding && !binding.terminalId && screenKey(binding))
+  return Boolean(
+    binding && (binding.chatId || binding.sessionId || (binding.kind === 'bot' && binding.botAddress))
+  )
 }
 
 function isRemoteSurface(item) {
@@ -2062,7 +2067,7 @@ function bindSurfaceToPane(paneId, item) {
         agent: item.agent,
         agentState: item.agentState,
         branch: item.branch,
-        sessionId: item.sessionId,
+        sessionId: item.sessionId || null,
         taskTitle: item.taskTitle,
         botAddress: item.botAddress || null,
         botOn: item.botOn || null,
@@ -2379,7 +2384,17 @@ async function refreshFleet(manual) {
  * Ask the worker for screens newer than the ones already shown. The answer is
  * immediate (cached text); slow reads arrive later as `omni.screens` pushes.
  */
+let screensPending = null
 async function refreshScreens({ force = false, priority = [] } = {}) {
+  if (screensInflight) {
+    // A bind / send while a poll is in flight must not be dropped.
+    const prev = screensPending || { force: false, priority: [] }
+    screensPending = {
+      force: Boolean(force || prev.force),
+      priority: [...new Set([...(prev.priority || []), ...(priority || [])])]
+    }
+    return
+  }
   const targets = []
   const known = {}
   const seen = new Set()
@@ -2392,8 +2407,7 @@ async function refreshScreens({ force = false, priority = [] } = {}) {
     targets.push(screenTarget(binding))
     if (state.screens[key]) known[key] = state.screens[key].rev
   }
-  if (targets.length === 0 || screensInflight) return
-  // The pane being typed in, or selected, gets the fastest refresh.
+  if (targets.length === 0) return
   const focusPane = document.activeElement?.closest?.('[data-pane-id]')?.getAttribute('data-pane-id')
   const wanted = new Set(priority)
   for (const pane of state.layout?.panes || []) {
@@ -2407,7 +2421,7 @@ async function refreshScreens({ force = false, priority = [] } = {}) {
     const result = await request(
       'omni.readScreens',
       { targets, known, priority: [...wanted], force },
-      20000
+      45000
     )
     ingestScreens(result?.screens)
   } catch (error) {
@@ -2415,6 +2429,11 @@ async function refreshScreens({ force = false, priority = [] } = {}) {
     updateStatus()
   } finally {
     screensInflight = false
+    if (screensPending) {
+      const next = screensPending
+      screensPending = null
+      void refreshScreens(next)
+    }
   }
 }
 

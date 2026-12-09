@@ -11,19 +11,19 @@ import { join } from 'node:path'
 const LAYOUT_KEY = 'omni.layout'
 const CATALOG_CACHE_KEY = 'omni.catalogCache'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.4.1'
+const PLUGIN_VERSION = '1.4.2'
 
 // Fleet scan pacing. The host tier is in-process RPC; the CLI tier spawns processes.
 const HOST_TIER_MIN_MS = 2500
 const HOST_SCAN_CONCURRENCY = 6
 const EMPTY_WORKSPACE_RESCAN_MS = 30000
 const PROJECT_CACHE_MS = 60000
-const CLI_FLEET_TTL_MS = 45000
+const CLI_FLEET_TTL_MS = 20000
 const CLI_FLEET_EARLY_MS = 8000
 const CLI_ROUTES_TTL_MS = 5 * 60000
 const CLI_ROUTES_RETRY_MS = 30000
 const CLI_ROUTE_KEEP_FAILS = 3
-const CLI_ROUTE_RETRY_EVERY = 4
+const CLI_ROUTE_RETRY_EVERY = 2
 const CLI_DOWN_BACKOFF_MS = 60000
 const CATALOG_PERSIST_MIN_MS = 20000
 const CATALOG_PERSIST_MAX_ROWS = 400
@@ -37,7 +37,7 @@ const SCREEN_CLI_BUDGET_PER_SEC = 1
 const SCREEN_CLI_PER_MINUTE_DEFAULT = 30
 const SCREEN_HOT_WINDOW_MS = 10000
 const REMOTE_SCREEN_STEPS_MS = [3000, 3000, 5000, 8000, 12000]
-const SCREEN_FIRST_WAIT_MS = 1200
+const SCREEN_FIRST_WAIT_MS = 2500
 const SCREEN_PUSH_BATCH_MS = 40
 const SCREEN_CACHE_MAX = 96
 const SCREEN_CACHE_IDLE_MS = 10 * 60000
@@ -237,7 +237,8 @@ export default function activate(orca) {
     if (value) {
       scheduleFleetRefresh(orca, 0)
     } else {
-      value = await getCatalog(orca, { maxAgeMs: 0 })
+      // Cold open: scan remotes in this request so chats appear without waiting for a later tick.
+      value = await getCatalog(orca, { maxAgeMs: 0, forceCli: !cliFleet.at })
     }
     if (!value.meta?.stale) {
       const partial = Boolean(value.meta?.partial)
@@ -584,9 +585,12 @@ export default function activate(orca) {
       })
     }
     const key = screenKeyOf(target)
-    const sent = target.terminalId
-      ? await sendToTerminal(orca, target.terminalId, target.hostId, text, Boolean(input?.enter))
-      : await sendToChat(orca, target, text)
+    // Named agent sessions (and bots) take messages via agent send; plain shells stay on the PTY.
+    const sessionChatId = target.chatId || target.sessionId || null
+    const asChat = Boolean(sessionChatId || (target.botAddress && !target.terminalId))
+    const sent = asChat
+      ? await sendToChat(orca, { ...target, chatId: sessionChatId || target.chatId }, text)
+      : await sendToTerminal(orca, target.terminalId, target.hostId, text, Boolean(input?.enter))
 
     // Re-read shortly after so the pane shows the result.
     const entry = screenEntry(key)
@@ -597,7 +601,7 @@ export default function activate(orca) {
     const preferCli = (await getSetting(orca, 'preferScreenCli')) !== false
     setTimeout(
       () => void refreshScreen(orca, target, { preferCli, force: true }),
-      target.terminalId ? 250 : 900
+      asChat ? 900 : 250
     )
     return { accepted: true, screen: null, via: sent.via, key }
   })
@@ -1823,7 +1827,7 @@ function applySurfacePatch(existing, patch) {
 // CLI tier
 // ---------------------------------------------------------------------------
 
-const LOCAL_ROUTE = { key: 'local', label: 'Local', hostId: 'local', environment: 'local' }
+const LOCAL_ROUTE = { key: 'local', label: 'Local', hostId: 'local', environment: null }
 const SESSION_ADDRESS_PREFIX = 'orca_session_id:'
 
 const cliFleet = {
@@ -1991,30 +1995,37 @@ async function scanCliRoute(route, force) {
     }
   }
   const opts = {
-    environment: route.environment,
-    timeoutMs: route.key === 'local' ? 12000 : 15000,
+    environment: route.environment || undefined,
+    timeoutMs: route.key === 'local' ? 12000 : 20000,
     lane: fleetCliLane
   }
-  const [ps, list] = await Promise.all([
+  // agent list is the authoritative chat/session roster; worktree ps can lag on a sleepy remote.
+  const [ps, list, agents] = await Promise.all([
     runOrca(['worktree', 'ps', '--limit', '300', '--json'], opts),
-    runOrca(['terminal', 'list', '--json'], opts)
+    runOrca(['terminal', 'list', '--json'], opts),
+    runOrca(['agent', 'list', '--json'], opts)
   ])
   const worktrees = ps.ok ? extractArray(ps.payload, ['worktrees']) : []
   const terminals = list.ok ? extractArray(list.payload, ['terminals']) : []
-  const ok = ps.ok || list.ok
+  const agentRows = agents.ok ? extractArray(agents.payload, ['agents']) : []
+  const ok = ps.ok || list.ok || agents.ok
   let error = null
-  if (!ps.ok) error = `worktree ps: ${ps.error || 'failed'}`
+  if (!ps.ok && !list.ok && !agents.ok) {
+    error = `worktree ps: ${ps.error || 'failed'}; agent list: ${agents.error || 'failed'}`
+  } else if (!ps.ok) error = `worktree ps: ${ps.error || 'failed'}`
   else if (!list.ok) error = `terminal list: ${list.error || 'failed'}`
+  else if (!agents.ok) error = `agent list: ${agents.error || 'failed'}`
   return {
     route,
     ok,
     skipped: false,
-    missing: Boolean(ps.missing && list.missing),
+    missing: Boolean(ps.missing && list.missing && agents.missing),
     error,
-    rows: ok ? rowsFromRouteScan(route, worktrees, terminals) : [],
+    rows: ok ? rowsFromRouteScan(route, worktrees, terminals, agentRows) : [],
     botHomes: worktrees.filter((ws) => ws?.botHome && ws.path).map((ws) => String(ws.path)),
     worktrees: worktrees.length,
     terminals: terminals.length,
+    agents: agentRows.length,
     ms: Date.now() - started
   }
 }
@@ -2051,7 +2062,7 @@ function agentChatId(agent) {
   return null
 }
 
-function rowsFromRouteScan(route, worktrees, terminals) {
+function rowsFromRouteScan(route, worktrees, terminals, agentList = []) {
   /** @type {Map<string, object>} */
   const wsById = new Map()
   /** @type {Map<string, { agent: object, ws: object }>} */
@@ -2093,6 +2104,77 @@ function rowsFromRouteScan(route, worktrees, terminals) {
   }
   for (const [chatId, { agent, ws }] of chats) {
     rows.push(cliChatRow(route, chatId, ws, agent))
+  }
+
+  // agent list catches chats (and named terminal sessions) that worktree ps has not attached yet.
+  const byPaneKey = new Map()
+  for (const term of terminals) {
+    if (term?.tabId != null && term?.leafId != null) {
+      byPaneKey.set(`${term.tabId}:${term.leafId}`, term)
+    }
+    if (term?.recordedPaneKey) byPaneKey.set(String(term.recordedPaneKey), term)
+  }
+  const haveChat = new Set(rows.filter((r) => r.chatId).map((r) => r.chatId))
+  const haveTerm = new Set(rows.filter((r) => r.terminalId).map((r) => r.terminalId))
+  for (const agent of agentList) {
+    if (!agent || typeof agent !== 'object') continue
+    const ws =
+      (agent.worktreeId && wsById.get(String(agent.worktreeId))) ||
+      {
+        worktreeId: agent.worktreeId || null,
+        displayName: agent.workspace || null,
+        repo: agent.repo || null,
+        hostId: agent.hostId || null
+      }
+    const synthetic = {
+      agentType: agent.agent,
+      state: agent.state,
+      orcaSessionId: agent.orcaSessionId,
+      conversationName: agent.title,
+      taskTitle: agent.title,
+      displayName: agent.title,
+      lastAssistantMessage: agent.lastAssistantMessage,
+      paneKey: agent.paneKey
+    }
+    if (agent.kind === 'chat' && agent.orcaSessionId) {
+      const chatId = String(agent.orcaSessionId)
+      if (haveChat.has(chatId)) continue
+      haveChat.add(chatId)
+      rows.push(cliChatRow(route, chatId, ws, synthetic))
+      continue
+    }
+    if (agent.kind === 'terminal') {
+      const term = agent.paneKey ? byPaneKey.get(String(agent.paneKey)) : null
+      const handle = term?.handle || agentTerminalHandle(agent) || null
+      if (handle) {
+        if (haveTerm.has(String(handle))) {
+          const existing = rows.find((r) => r.terminalId === String(handle))
+          if (existing && !existing.sessionId && agent.orcaSessionId) {
+            existing.sessionId = String(agent.orcaSessionId)
+          }
+          continue
+        }
+        haveTerm.add(String(handle))
+        rows.push(cliSurfaceRow(route, String(handle), ws, term, synthetic))
+      } else if (agent.orcaSessionId) {
+        const chatId = String(agent.orcaSessionId)
+        // Prefer attaching the session id to the worktree's existing agent terminal over a duplicate chat card.
+        const existing = rows.find(
+          (r) =>
+            r.terminalId &&
+            r.kind === 'agent' &&
+            String(r.workspaceId || '') === String(agent.worktreeId || '') &&
+            (!agent.agent || !r.agent || r.agent === agent.agent)
+        )
+        if (existing) {
+          if (!existing.sessionId) existing.sessionId = chatId
+          continue
+        }
+        if (haveChat.has(chatId)) continue
+        haveChat.add(chatId)
+        rows.push(cliChatRow(route, chatId, ws, synthetic))
+      }
+    }
   }
   return rows
 }
@@ -2500,8 +2582,8 @@ function createPacedLane(max, perMinute) {
 }
 
 let screenCliPerMinute = SCREEN_CLI_PER_MINUTE_DEFAULT
-const fleetCliLane = createLane(3)
-const screenCliLane = createPacedLane(2, () => screenCliPerMinute)
+const fleetCliLane = createLane(4)
+const screenCliLane = createPacedLane(3, () => screenCliPerMinute)
 
 /** Start times of recent spawns, for the fleet diagnostics. */
 const cliSpawnTimes = []
@@ -2905,13 +2987,16 @@ function screenPayload(entry) {
 
 /**
  * What a pane shows: a terminal, a chat, or a bot (its Home Chat).
- * @typedef {{ terminalId?: string | null, chatId?: string | null, botAddress?: string | null, botOn?: string | null, hostId?: string | null }} ScreenTarget
+ * @typedef {{ terminalId?: string | null, chatId?: string | null, sessionId?: string | null, botAddress?: string | null, botOn?: string | null, hostId?: string | null }} ScreenTarget
  */
 
 /** Same key the panel computes for a binding. */
 function screenKeyOf(target) {
-  if (target?.terminalId) return String(target.terminalId)
+  // Prefer a session transcript key when we have one: agent read works for chats and
+  // for named terminal agents, and does not need a live PTY on a sleepy remote.
   if (target?.chatId) return `chat:${target.chatId}`
+  if (target?.sessionId) return `chat:${target.sessionId}`
+  if (target?.terminalId) return String(target.terminalId)
   if (target?.botAddress) return `bot:${target.botOn || 'local'}:${target.botAddress}`
   return null
 }
@@ -2920,7 +3005,12 @@ function normalizeTarget(raw) {
   if (!raw || typeof raw !== 'object') return null
   const target = {
     terminalId: raw.terminalId ? String(raw.terminalId) : null,
-    chatId: raw.chatId ? String(raw.chatId).replace(/^chat:/, '').replace(SESSION_ADDRESS_PREFIX, '') : null,
+    chatId: raw.chatId
+      ? String(raw.chatId).replace(/^chat:/, '').replace(SESSION_ADDRESS_PREFIX, '')
+      : null,
+    sessionId: raw.sessionId
+      ? String(raw.sessionId).replace(/^chat:/, '').replace(SESSION_ADDRESS_PREFIX, '')
+      : null,
     botAddress: raw.botAddress ? String(raw.botAddress).replace(/^bot:/, '') : null,
     botOn: raw.botOn ? String(raw.botOn) : null,
     hostId: raw.hostId ? String(raw.hostId) : null
@@ -2971,9 +3061,12 @@ function refreshScreen(orca, target, opts = {}) {
   const key = screenKeyOf(target)
   const entry = screenEntry(key)
   if (entry.inflight) return entry.inflight
-  const work = target.terminalId
-    ? doRefreshScreen(orca, target.terminalId, entry, target.hostId, opts)
-    : refreshChatScreen(orca, key, entry, target, opts)
+  // Named agent sessions (chat or terminal) read via `agent read`. Plain shells keep terminal read.
+  const sessionChatId = target.chatId || target.sessionId || null
+  const useAgentRead = Boolean(sessionChatId || (target.botAddress && !target.terminalId))
+  const work = useAgentRead
+    ? refreshChatScreen(orca, key, entry, { ...target, chatId: sessionChatId || target.chatId }, opts)
+    : doRefreshScreen(orca, target.terminalId, entry, target.hostId, opts)
   const run = work
     .catch((error) => orca.log(`screen read failed for ${key}: ${error?.message || error}`))
     .then(() => {
@@ -3217,7 +3310,11 @@ async function resolveBotHomeChat(botAddress, environment, { force = false, urge
 async function refreshChatScreen(orca, key, entry, target, opts) {
   const now = Date.now()
   if (!opts.force && entry.text != null && now < entry.nextAt) return
-  const who = target.botAddress ? `bot ${target.botAddress}` : 'this chat'
+  const who = target.botAddress
+    ? `bot ${target.botAddress}`
+    : target.sessionId || target.chatId
+      ? 'this agent session'
+      : 'this chat'
   if (now < cliDownUntil && !opts.force) {
     if (entry.text == null) {
       setScreen(orca, key, entry, `// cannot read ${who}: the orca CLI was not found`, 'empty')
@@ -3226,6 +3323,16 @@ async function refreshChatScreen(orca, key, entry, target, opts) {
   }
   const environment = environmentForChat(target)
   const urgent = isUrgentRead(entry, opts)
+  // Immediate text so the pane is never stuck on the panel's empty placeholder while the CLI runs.
+  if (entry.text == null || entry.source === 'loading') {
+    const where = environment
+      ? ` on ${hostLabels.get(`runtime:${environment}`) || environment}`
+      : ''
+    const tip = target.botAddress
+      ? `… looking up ${target.botAddress}'s Home Chat${where}`
+      : `… reading conversation${where}`
+    if (entry.text !== tip) setScreen(orca, key, entry, tip, 'loading')
+  }
   const fail = (error, missing) => {
     if (missing) cliDownUntil = Date.now() + CLI_DOWN_BACKOFF_MS
     entry.fails += 1
@@ -3256,12 +3363,12 @@ async function refreshChatScreen(orca, key, entry, target, opts) {
     [
       'agent',
       'read',
-      `${SESSION_ADDRESS_PREFIX}${chatId}`,
+      `--id=${SESSION_ADDRESS_PREFIX}${chatId}`,
       '--limit',
       String(CHAT_READ_LIMIT),
       '--json'
     ],
-    { environment, timeoutMs: environment ? 12000 : 8000, lane: screenCliLane, urgent }
+    { environment, timeoutMs: environment ? 20000 : 10000, lane: screenCliLane, urgent }
   )
   if (!result.ok) {
     fail(result.error || 'agent read failed', result.missing)
