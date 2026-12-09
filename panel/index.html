@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OmniView</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">OmniView</span>
+          <span class="brand-tag">#omniview</span>
+          <span id="plugin-version" class="brand-version" title="Plugin version">v…</span>
+        </div>
+        <div class="toolbar">
+          <div class="seg" title="Grow one pane at a time">
+            <button id="add-pane" type="button" title="Add pane">+</button>
+            <button id="remove-pane" type="button" title="Remove selected / last pane">−</button>
+          </div>
+          <div class="seg" title="Snap to a fixed grid (optional)">
+            <button type="button" data-grid="1x1">1</button>
+            <button type="button" data-grid="2x2">2×2</button>
+            <button type="button" data-grid="3x3">3×3</button>
+            <button type="button" data-grid="4x4">4×4</button>
+          </div>
+          <button id="color-selected" class="btn" type="button" title="Color all selected panes">
+            Color selected
+          </button>
+          <button id="refresh" class="btn" type="button">Refresh fleet</button>
+          <label class="live-label" title="Auto-refresh catalog across local + remote">
+            <input id="live-toggle" type="checkbox" checked />
+            Live
+          </label>
+        </div>
+        <div id="status" class="status-pill">Loading…</div>
+      </header>
+      <div class="session-bar">
+        <div id="session-tabs" class="session-tabs" aria-label="OmniView sessions"></div>
+        <div class="session-actions">
+          <button id="session-new" class="btn" type="button" title="New empty session">New</button>
+          <button id="session-dup" class="btn" type="button" title="Duplicate active session">
+            Duplicate
+          </button>
+          <button id="session-rename" class="btn ghost" type="button">Rename</button>
+          <button id="session-delete" class="btn ghost" type="button">Delete</button>
+        </div>
+      </div>
+
+      <div class="main">
+        <aside class="rail">
+          <div class="rail-head">
+            <h2>Fleet</h2>
+            <div id="fleet-meta" class="fleet-meta">…</div>
+            <input
+              id="filter"
+              class="field"
+              type="search"
+              placeholder="Filter agents, bots, hosts…"
+              autocomplete="off"
+            />
+            <div class="seg filters">
+              <button type="button" data-kind-filter="all" class="active">All</button>
+              <button type="button" data-kind-filter="agent">Agents</button>
+              <button type="button" data-kind-filter="bot">Bots</button>
+              <button type="button" data-kind-filter="terminal">Terms</button>
+            </div>
+            <div class="seg filters">
+              <button type="button" data-host-filter="all" class="active">Any host</button>
+              <button type="button" data-host-filter="local">Local</button>
+              <button type="button" data-host-filter="remote">Remote</button>
+            </div>
+          </div>
+          <div id="rail-list" class="rail-list"></div>
+        </aside>
+        <section class="stage">
+          <div id="grid" class="grid" aria-label="OmniView panes"></div>
+          <p class="hint">
+            + adds panes · multi-select + Color selected · drag to bind · ❯ prompt sends into the live
+            session (including /commands) · ↗ / right-click for Orca handoff &amp; native menus
+          </p>
+        </section>
+      </div>
+    </div>
+
+    <div id="color-pop" class="color-pop hidden" role="dialog" aria-label="Border color"></div>
+    <div id="ctx-menu" class="ctx-menu hidden" role="menu" aria-label="Pane actions"></div>
+    <script src="./app.js"></script>
+  </body>
+</html>

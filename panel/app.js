@@ -1,0 +1,1436 @@
+'use strict'
+
+/**
+ * OmniView panel — keeps the DOM stable while screens poll so compose never loses focus.
+ * Full harness TUIs (slash commands, handoff menus) live in Orca; we open/focus there.
+ */
+
+/** @typedef {{ id: string, title: string, borderColor: string, binding: object | null }} Pane */
+
+const state = {
+  layout: null,
+  store: null,
+  catalog: [],
+  meta: null,
+  attention: {},
+  screens: {},
+  pollMs: 1500,
+  fleetMs: 5000,
+  borderPalette: [],
+  maxPanes: 16,
+  selectedPaneIds: new Set(),
+  anchorPaneId: null,
+  filter: '',
+  kindFilter: 'all',
+  hostFilter: 'all',
+  liveFleet: true,
+  lastFleetAt: null,
+  busy: false,
+  error: null,
+  drag: null,
+  wiredGrid: false
+}
+
+let pollTimer = null
+let fleetTimer = null
+let persistTimer = null
+let unsubs = []
+
+const el = {
+  status: document.getElementById('status'),
+  grid: document.getElementById('grid'),
+  railList: document.getElementById('rail-list'),
+  filter: document.getElementById('filter'),
+  sessionTabs: document.getElementById('session-tabs'),
+  colorPop: document.getElementById('color-pop'),
+  ctxMenu: document.getElementById('ctx-menu'),
+  fleetMeta: document.getElementById('fleet-meta'),
+  liveToggle: document.getElementById('live-toggle')
+}
+
+boot()
+
+async function boot() {
+  if (!window.orca) {
+    el.status.textContent = 'Open this panel inside Orca.'
+    el.status.classList.add('warn')
+    return
+  }
+
+  wireChrome()
+  try {
+    const snapshot = await request('omni.getState')
+    applySnapshot(snapshot)
+    render(true)
+    startPolling()
+    startFleetSync()
+  } catch (error) {
+    state.error = formatError(error)
+    render(true)
+  }
+
+  unsubs.push(orca.on('theme', () => updateStatus()))
+
+  if (orca.plugin?.on) {
+    unsubs.push(
+      orca.plugin.on('omni.catalog', (payload) => {
+        state.catalog = payload.catalog || []
+        state.meta = payload.meta || state.meta
+        state.lastFleetAt = payload.at || Date.now()
+        if (payload.layout) state.layout = payload.layout
+        if (payload.store) state.store = payload.store
+        syncBindingsFromCatalog()
+        renderSessions()
+        renderRail()
+        patchPaneChrome()
+        updateStatus()
+      })
+    )
+    unsubs.push(
+      orca.plugin.on('omni.attention', (payload) => {
+        if (!payload?.paneKey) return
+        state.attention[payload.paneKey] = payload
+        if (payload.terminalId) state.attention[`term:${payload.terminalId}`] = payload
+        patchPaneChrome()
+        updateStatus()
+      })
+    )
+  }
+
+  window.addEventListener('beforeunload', () => {
+    for (const u of unsubs) {
+      try {
+        u?.dispose?.()
+      } catch {
+        /* ignore */
+      }
+    }
+    stopPolling()
+    stopFleetSync()
+  })
+}
+
+function wireChrome() {
+  document.querySelectorAll('[data-grid]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const [cols, rows] = button.getAttribute('data-grid').split('x').map(Number)
+      await applyGrid(cols, rows)
+    })
+  })
+
+  document.getElementById('add-pane')?.addEventListener('click', async () => {
+    try {
+      const result = await request('omni.addPane')
+      applySessionResult(result)
+      render(true)
+      await refreshScreens({ remount: false })
+    } catch (error) {
+      state.error = formatError(error)
+      updateStatus()
+    }
+  })
+
+  document.getElementById('remove-pane')?.addEventListener('click', async () => {
+    const id =
+      [...state.selectedPaneIds][0] ||
+      state.layout?.panes[state.layout.panes.length - 1]?.id
+    try {
+      const result = await request('omni.removePane', { id })
+      applySessionResult(result)
+      state.selectedPaneIds.delete(id)
+      render(true)
+      await refreshScreens({ remount: false })
+    } catch (error) {
+      state.error = formatError(error)
+      updateStatus()
+    }
+  })
+
+  document.getElementById('refresh')?.addEventListener('click', () => refreshFleet(true))
+
+  document.getElementById('color-selected')?.addEventListener('click', () => {
+    if (state.selectedPaneIds.size === 0) {
+      state.error = 'Select panes first (click, shift-click, or checkboxes)'
+      updateStatus()
+      return
+    }
+    // Anchor near the selection (not the top toolbar), so row 3 panes don't
+    // open a picker that looks like it belongs to row 1.
+    const ids = [...state.selectedPaneIds]
+    const anchor =
+      selectionColorAnchor(ids) || document.getElementById('color-selected')
+    showColorPop(ids, anchor)
+  })
+
+  document.getElementById('session-new')?.addEventListener('click', async () => {
+    const name = window.prompt('New session name', suggestSessionName())
+    if (name == null) return
+    try {
+      const result = await request('omni.createSession', { name: name.trim() || undefined })
+      applySessionResult(result)
+      render(true)
+      await refreshScreens({ remount: false })
+    } catch (error) {
+      state.error = formatError(error)
+      updateStatus()
+    }
+  })
+
+  document.getElementById('session-dup')?.addEventListener('click', async () => {
+    try {
+      const result = await request('omni.duplicateSession', {
+        id: state.store?.activeSessionId || state.layout?.activeSessionId
+      })
+      applySessionResult(result)
+      render(true)
+      await refreshScreens({ remount: false })
+    } catch (error) {
+      state.error = formatError(error)
+      updateStatus()
+    }
+  })
+
+  document.getElementById('session-rename')?.addEventListener('click', async () => {
+    const current =
+      (state.store?.sessions || []).find((s) => s.id === state.store?.activeSessionId)?.name ||
+      'Session'
+    const name = window.prompt('Rename session', current)
+    if (!name) return
+    try {
+      const result = await request('omni.renameSession', {
+        id: state.store?.activeSessionId,
+        name
+      })
+      applySessionResult(result)
+      renderSessions()
+      updateStatus()
+    } catch (error) {
+      state.error = formatError(error)
+      updateStatus()
+    }
+  })
+
+  document.getElementById('session-delete')?.addEventListener('click', async () => {
+    const id = state.store?.activeSessionId || state.layout?.activeSessionId
+    if (!id) return
+    if (!window.confirm('Delete this OmniView session? Bindings are only removed from this session.')) {
+      return
+    }
+    try {
+      const result = await request('omni.deleteSession', { id })
+      applySessionResult(result)
+      state.selectedPaneIds.clear()
+      render(true)
+      await refreshScreens({ remount: false })
+    } catch (error) {
+      state.error = formatError(error)
+      updateStatus()
+    }
+  })
+
+  el.filter?.addEventListener('input', () => {
+    state.filter = el.filter.value.trim().toLowerCase()
+    renderRail()
+  })
+
+  document.querySelectorAll('[data-kind-filter]').forEach((button) => {
+    button.addEventListener('click', () => {
+      state.kindFilter = button.getAttribute('data-kind-filter') || 'all'
+      document.querySelectorAll('[data-kind-filter]').forEach((b) => {
+        b.classList.toggle('active', b === button)
+      })
+      renderRail()
+    })
+  })
+
+  document.querySelectorAll('[data-host-filter]').forEach((button) => {
+    button.addEventListener('click', () => {
+      state.hostFilter = button.getAttribute('data-host-filter') || 'all'
+      document.querySelectorAll('[data-host-filter]').forEach((b) => {
+        b.classList.toggle('active', b === button)
+      })
+      renderRail()
+    })
+  })
+
+  el.liveToggle?.addEventListener('change', () => {
+    state.liveFleet = Boolean(el.liveToggle.checked)
+    if (state.liveFleet) startFleetSync()
+    else stopFleetSync()
+    updateStatus()
+  })
+
+  document.addEventListener('click', (event) => {
+    if (!el.colorPop.contains(event.target) && !event.target.closest?.('.swatch, #color-selected')) {
+      hideColorPop()
+    }
+    if (!el.ctxMenu.contains(event.target)) hideCtxMenu()
+  })
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      hideColorPop()
+      hideCtxMenu()
+    }
+  })
+
+  el.ctxMenu?.addEventListener('click', onCtxMenuClick)
+}
+
+function applySnapshot(snapshot) {
+  state.layout = snapshot.layout
+  state.store = snapshot.store || null
+  state.catalog = snapshot.catalog || []
+  state.meta = snapshot.meta || null
+  state.attention = snapshot.attention || {}
+  state.pollMs = snapshot.pollMs || 1500
+  state.fleetMs = snapshot.fleetMs || 5000
+  state.borderPalette = snapshot.borderPalette || []
+  state.maxPanes = snapshot.maxPanes || 16
+  state.error = null
+  if (el.liveToggle) el.liveToggle.checked = state.liveFleet
+  const versionEl = document.getElementById('plugin-version')
+  if (versionEl) {
+    versionEl.textContent = snapshot.version ? `v${snapshot.version}` : ''
+    versionEl.title = snapshot.version
+      ? `OmniView plugin v${snapshot.version}`
+      : 'Plugin version'
+  }
+}
+
+function applySessionResult(result) {
+  if (result?.layout) state.layout = result.layout
+  if (result?.store) state.store = result.store
+}
+
+function render(remountGrid) {
+  renderSessions()
+  renderRail()
+  if (remountGrid || !state.wiredGrid) remountGridDom()
+  else {
+    patchPaneChrome()
+    patchScreens()
+  }
+  markGridButtons()
+  updateStatus()
+}
+
+function renderSessions() {
+  if (!el.sessionTabs) return
+  const sessions = state.store?.sessions || state.layout?.sessions || []
+  const active = state.store?.activeSessionId || state.layout?.activeSessionId
+  if (!sessions.length) {
+    el.sessionTabs.innerHTML = `<span class="hint">No sessions</span>`
+    return
+  }
+  el.sessionTabs.innerHTML = sessions
+    .map((s) => {
+      const stale = s.staleCount ? ` · ${s.staleCount} stale` : ''
+      return `<button type="button" class="session-tab ${
+        s.id === active ? 'active' : ''
+      }" data-session-id="${escapeAttr(s.id)}" title="${escapeAttr(
+        `${s.name} · ${s.paneCount || s.panes?.length || 0} panes${stale}`
+      )}">${escapeHtml(s.name)}${
+        s.staleCount ? `<span class="stale-dot" title="${s.staleCount} stale panes"></span>` : ''
+      }</button>`
+    })
+    .join('')
+  el.sessionTabs.querySelectorAll('[data-session-id]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const id = button.getAttribute('data-session-id')
+      if (!id || id === active) return
+      try {
+        const result = await request('omni.switchSession', { id })
+        applySessionResult(result)
+        state.selectedPaneIds.clear()
+        render(true)
+        await refreshScreens({ remount: false })
+      } catch (error) {
+        state.error = formatError(error)
+        updateStatus()
+      }
+    })
+  })
+}
+
+function markGridButtons() {
+  const layout = state.layout
+  document.querySelectorAll('[data-grid]').forEach((button) => {
+    const key = `${layout?.cols || 0}x${layout?.rows || 0}`
+    const fixed = layout?.mode === 'fixed'
+    button.classList.toggle('active', fixed && button.getAttribute('data-grid') === key)
+  })
+}
+
+function renderRail() {
+  const q = state.filter
+  const items = (state.catalog || []).filter((item) => {
+    if (state.kindFilter !== 'all' && item.kind !== state.kindFilter) return false
+    if (state.hostFilter === 'local' && item.hostKind && item.hostKind !== 'local') return false
+    if (state.hostFilter === 'remote' && (!item.hostKind || item.hostKind === 'local')) return false
+    if (!q) return true
+    const hay = [
+      item.label,
+      item.projectName,
+      item.workspaceName,
+      item.agent,
+      item.kind,
+      item.branch,
+      item.hostId,
+      item.hostLabel,
+      item.taskTitle
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    return hay.includes(q)
+  })
+
+  /** @type {Map<string, object[]>} */
+  const groups = new Map()
+  for (const item of items) {
+    const host = item.hostLabel || item.hostId || 'Local'
+    const project = item.projectName || 'No project'
+    const key = `${host} · ${project}`
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(item)
+  }
+
+  if (el.fleetMeta) {
+    const m = state.meta
+    el.fleetMeta.textContent = m
+      ? `${m.agents || 0} agents · ${m.bots || 0} bots · ${m.terminals || 0} terms · ${m.localWorkspaces || 0} local · ${m.remoteWorkspaces || 0} remote`
+      : 'Fleet'
+  }
+
+  if (groups.size === 0) {
+    const remoteEmpty = state.hostFilter === 'remote'
+    const botEmpty = state.kindFilter === 'bot'
+    const hints = []
+    if (remoteEmpty) {
+      hints.push(
+        'No remote surfaces in the catalog yet. Paired Remote Orca Server rows need Orca host API 1.11+; OmniView also tries <code>orca worktree ps</code> / <code>orca bot list</code>. SSH remotes show when Orca lists them. Try Refresh fleet, or clear the Remote filter.'
+      )
+    }
+    if (botEmpty) {
+      hints.push(
+        'No bots found. OmniView reads <code>orca bot list</code> and bot workers. Confirm the Orca CLI works in a terminal: <code>orca bot list --json</code>, then Refresh fleet.'
+      )
+    }
+    if (!hints.length) hints.push('No surfaces match. Refresh fleet or clear filters.')
+    if (state.meta?.warnings?.length) {
+      hints.push(state.meta.warnings[0])
+    }
+    el.railList.innerHTML = `<div class="hint empty-hint">${hints.join('<br/><br/>')}</div>`
+    return
+  }
+
+  el.railList.innerHTML = [...groups.entries()]
+    .map(
+      ([name, surfaces]) => `<div class="group">
+        <div class="group-title">${escapeHtml(name)}</div>
+        ${surfaces.map(renderSurfaceCard).join('')}
+      </div>`
+    )
+    .join('')
+
+  el.railList.querySelectorAll('.surface').forEach((node) => {
+    node.addEventListener('dragstart', onCatalogDragStart)
+    node.addEventListener('dragend', onDragEnd)
+    node.addEventListener('dblclick', onCatalogDoubleClick)
+  })
+}
+
+function renderSurfaceCard(item) {
+  const needs = item.agentState === 'blocked' || item.agentState === 'waiting'
+  const sub = [item.workspaceName, item.branch, item.agent || item.taskTitle]
+    .filter(Boolean)
+    .join(' · ')
+  const bindable = Boolean(item.terminalId)
+  if (!bindable) return ''
+  return `<button class="surface" draggable="true" data-id="${escapeAttr(item.id)}" type="button" title="Drag onto a pane">
+    <span class="kind ${escapeAttr(item.kind)}">${kindGlyph(item.kind)}</span>
+    <span class="surface-meta">
+      <span class="surface-label">${escapeHtml(item.label)}</span>
+      <span class="surface-sub">${escapeHtml(sub)}</span>
+    </span>
+    ${
+      needs
+        ? '<span class="badge needs">needs you</span>'
+        : `<span class="badge">${escapeHtml(item.kind)}</span>`
+    }
+  </button>`
+}
+
+function kindGlyph(kind) {
+  if (kind === 'agent') return 'A'
+  if (kind === 'bot') return 'B'
+  return 'T'
+}
+
+function remountGridDom() {
+  const layout = state.layout
+  if (!layout) {
+    el.grid.innerHTML = ''
+    state.wiredGrid = false
+    return
+  }
+
+  const active = document.activeElement
+  const activePane = active?.closest?.('[data-pane-id]')?.getAttribute('data-pane-id')
+  const activeIsCompose = active?.classList?.contains('compose-input')
+  const activeComposeValue = activeIsCompose ? active.value : null
+  const activeTitle = active?.classList?.contains('pane-title')
+  const activeTitleValue = activeTitle ? active.value : null
+
+  el.grid.style.gridTemplateColumns = `repeat(${layout.cols}, minmax(0, 1fr))`
+  el.grid.style.gridTemplateRows = `repeat(${layout.rows}, minmax(0, 1fr))`
+  el.grid.innerHTML = layout.panes.map((pane) => renderPaneShell(pane)).join('')
+  state.wiredGrid = true
+
+  el.grid.querySelectorAll('.pane').forEach((node) => wirePaneNode(node))
+  patchScreens()
+
+  if (activePane) {
+    const pane = el.grid.querySelector(`[data-pane-id="${cssEscape(activePane)}"]`)
+    if (activeIsCompose) {
+      const input = pane?.querySelector('.compose-input')
+      if (input) {
+        input.value = activeComposeValue ?? ''
+        input.focus()
+        const len = input.value.length
+        input.setSelectionRange(len, len)
+      }
+    } else if (activeTitle) {
+      const input = pane?.querySelector('.pane-title')
+      if (input) {
+        input.value = activeTitleValue ?? input.value
+        input.focus()
+      }
+    }
+  }
+}
+
+function renderPaneShell(pane) {
+  const binding = pane.binding
+  const selected = state.selectedPaneIds.has(pane.id)
+  const needs = binding ? surfaceNeedsYou(binding) : false
+  const stale = binding?.stale?.status && binding.stale.status !== 'ok' ? binding.stale : null
+  const title =
+    pane.title ||
+    binding?.label ||
+    (binding ? `${binding.kind} · ${binding.workspaceName || binding.workspaceId}` : 'Pane')
+  const harness = binding?.agent || ''
+  const host = binding?.hostLabel || binding?.hostId || ''
+  const liveTerminal = Boolean(binding?.terminalId) && !stale
+
+  return `<section class="pane ${selected ? 'selected' : ''} ${needs ? 'needs-you' : ''} ${
+    stale ? 'stale' : ''
+  }" data-pane-id="${escapeAttr(pane.id)}" style="--pane-border:${escapeAttr(pane.borderColor)}">
+    <header class="pane-head" draggable="true" data-pane-id="${escapeAttr(pane.id)}">
+      <input class="pane-check" type="checkbox" ${selected ? 'checked' : ''} title="Multi-select" />
+      <button class="swatch" type="button" title="Border color" style="background:${escapeAttr(
+        pane.borderColor
+      )}"></button>
+      <input class="pane-title" value="${escapeAttr(title)}" placeholder="Custom title" />
+      <div class="pane-actions">
+        ${harness ? `<span class="harness-chip" title="Agent harness">${escapeHtml(harness)}</span>` : ''}
+        ${host ? `<span class="host-chip" title="Host">${escapeHtml(shortHost(host))}</span>` : ''}
+        ${stale ? `<span class="badge needs" title="${escapeAttr(stale.reason || '')}">stale</span>` : ''}
+        <button class="icon-btn" type="button" data-action="focus" title="Focus terminal (keep OmniView)" ${
+          liveTerminal ? '' : 'disabled'
+        }>↗</button>
+        <button class="icon-btn" type="button" data-action="clear" title="Clear pane">×</button>
+      </div>
+    </header>
+    <div class="pane-body">
+      ${
+        stale
+          ? renderStaleBody(pane, stale)
+          : liveTerminal
+            ? `<div class="term">
+               <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="term-label">${escapeHtml(
+                 binding.kind
+               )}${harness ? ` · ${escapeHtml(harness)}` : ''}</span></div>
+               <pre class="screen" data-terminal-id="${escapeAttr(
+                 binding.terminalId
+               )}">… waiting for output</pre>
+               <div class="pane-compose prompt-line">
+                 <span class="prompt-glyph" aria-hidden="true">❯</span>
+                 <input class="compose-input" placeholder="prompt or /command — Enter sends into the live session" />
+                 <button type="button" class="btn send-btn" data-action="send">Send</button>
+               </div>
+               <div class="harness-hint">Typed prompts and slash commands go to the real session. Native handoff / copy-context: ↗ or right-click.</div>
+             </div>`
+            : binding
+              ? `<div class="empty">
+                   <strong>Bound, waiting for a terminal</strong>
+                   <span>${escapeHtml(binding.label || binding.workspaceName || 'Surface')}</span>
+                 </div>`
+              : `<div class="empty">
+               <strong>Drop a surface here</strong>
+               <span>Drag an agent, bot, or terminal from the rail. Use + to add panes one by one.</span>
+             </div>`
+      }
+    </div>
+  </section>`
+}
+
+function renderStaleBody(pane, stale) {
+  const candidates = Array.isArray(stale.candidates) ? stale.candidates : []
+  const headline =
+    stale.status === 'missing-terminal'
+      ? 'Terminal closed'
+      : 'Worktree / workspace closed'
+  return `<div class="stale-body">
+    <strong>${escapeHtml(headline)}</strong>
+    <p>${escapeHtml(stale.reason || 'Binding kept in this session for reconnect.')}</p>
+    <div class="stale-actions">
+      <button type="button" class="btn" data-action="clear">Clear pane</button>
+      ${
+        candidates.length
+          ? `<label class="rebind-label">Rebind
+              <select data-action="rebind">
+                <option value="">Choose surface…</option>
+                ${candidates
+                  .map(
+                    (c) =>
+                      `<option value="${escapeAttr(c.id)}">${escapeHtml(
+                        `${c.label || c.terminalId} (${c.kind})`
+                      )}</option>`
+                  )
+                  .join('')}
+              </select>
+            </label>`
+          : '<span class="hint">No obvious replacement on the fleet right now.</span>'
+      }
+    </div>
+  </div>`
+}
+
+function wirePaneNode(node) {
+  const paneId = node.getAttribute('data-pane-id')
+
+  node.addEventListener('click', (event) => {
+    if (event.target.closest('button, input, .swatch, .pane-check')) return
+    selectPanes(paneId, event)
+  })
+
+  node.addEventListener('contextmenu', (event) => {
+    event.preventDefault()
+    if (!state.selectedPaneIds.has(paneId)) {
+      state.selectedPaneIds = new Set([paneId])
+      state.anchorPaneId = paneId
+      patchPaneChrome()
+    }
+    showCtxMenu(event.clientX, event.clientY, paneId)
+  })
+
+  node.addEventListener('dragover', onPaneDragOver)
+  node.addEventListener('dragleave', onPaneDragLeave)
+  node.addEventListener('drop', onPaneDrop)
+
+  const head = node.querySelector('.pane-head')
+  head?.addEventListener('dragstart', onPaneReorderDragStart)
+  head?.addEventListener('dragend', onDragEnd)
+
+  node.querySelector('.pane-check')?.addEventListener('click', (event) => {
+    event.stopPropagation()
+    togglePaneSelected(paneId)
+  })
+
+  node.querySelector('.pane-title')?.addEventListener('change', (event) => {
+    updatePane(paneId, { title: event.target.value }, { remount: false })
+  })
+
+  node.querySelector('.swatch')?.addEventListener('click', (event) => {
+    event.stopPropagation()
+    const ids = state.selectedPaneIds.has(paneId) ? [...state.selectedPaneIds] : [paneId]
+    showColorPop(ids, event.currentTarget)
+  })
+
+    node.querySelector('[data-action="focus"]')?.addEventListener('click', (event) => {
+      event.stopPropagation()
+      void openInOrca(paneId, { openWorkspace: false })
+    })
+
+  node.querySelectorAll('[data-action="clear"]').forEach((button) => {
+    button.addEventListener('click', (event) => {
+      event.stopPropagation()
+      updatePane(paneId, { binding: null, title: '' }, { remount: true })
+    })
+  })
+
+  node.querySelector('[data-action="rebind"]')?.addEventListener('change', async (event) => {
+    const surfaceId = event.target.value
+    if (!surfaceId) return
+    try {
+      const result = await request('omni.rebindPane', { paneId, surfaceId })
+      applySessionResult(result)
+      remountGridDom()
+      await refreshScreens({ remount: false })
+    } catch (error) {
+      state.error = formatError(error)
+      updateStatus()
+    }
+  })
+
+  const compose = node.querySelector('.compose-input')
+  compose?.addEventListener('keydown', async (event) => {
+    if (event.key !== 'Enter' || event.shiftKey) return
+    event.preventDefault()
+    await sendFromCompose(paneId, compose)
+  })
+  // Keep focus — don't let parent click handlers steal it.
+  compose?.addEventListener('mousedown', (event) => event.stopPropagation())
+  compose?.addEventListener('focus', () => {
+    if (!state.selectedPaneIds.has(paneId)) {
+      state.selectedPaneIds = new Set([paneId])
+      state.anchorPaneId = paneId
+      patchPaneChrome()
+    }
+  })
+
+  node.querySelector('[data-action="send"]')?.addEventListener('click', async (event) => {
+    event.stopPropagation()
+    const input = node.querySelector('.compose-input')
+    if (input) await sendFromCompose(paneId, input)
+  })
+}
+
+async function sendFromCompose(paneId, compose) {
+  const pane = state.layout?.panes.find((p) => p.id === paneId)
+  const terminalId = pane?.binding?.terminalId
+  if (!terminalId) return
+  const text = compose.value
+  if (!text) return
+  compose.value = ''
+  try {
+    const result = await request('omni.send', { terminalId, text, enter: true })
+    // Prefer the post-send screen from the worker (already coerced, no JSON envelopes).
+    if (result?.screen?.text != null) {
+      state.screens[terminalId] = {
+        text: normalizeScreenText(result.screen),
+        source: result.screen.source || 'stream'
+      }
+      patchScreens()
+    }
+    // Soft refresh without remounting — keep caret in this input.
+    setTimeout(() => refreshScreens({ remount: false }), 400)
+    compose.focus()
+  } catch (error) {
+    state.error = formatError(error)
+    updateStatus()
+    compose.focus()
+  }
+}
+
+function patchScreens() {
+  for (const pane of state.layout?.panes || []) {
+    const terminalId = pane.binding?.terminalId
+    if (!terminalId) continue
+    const node = el.grid.querySelector(
+      `.screen[data-terminal-id="${cssEscape(terminalId)}"]`
+    )
+    if (!node) continue
+    const entry = state.screens[terminalId]
+    const text = normalizeScreenText(entry)
+    const next = text || '… waiting for output'
+    if (node.dataset.raw !== next) {
+      const stick = node.scrollTop + node.clientHeight >= node.scrollHeight - 24
+      node.textContent = next
+      node.dataset.raw = next
+      node.title = entry?.source || 'stream'
+      if (stick) node.scrollTop = node.scrollHeight
+    }
+  }
+}
+
+function patchPaneChrome() {
+  for (const pane of state.layout?.panes || []) {
+    const node = el.grid.querySelector(`[data-pane-id="${cssEscape(pane.id)}"]`)
+    if (!node) continue
+    const stale = pane.binding?.stale?.status && pane.binding.stale.status !== 'ok'
+    node.classList.toggle('selected', state.selectedPaneIds.has(pane.id))
+    node.classList.toggle('needs-you', Boolean(pane.binding && surfaceNeedsYou(pane.binding)))
+    node.classList.toggle('stale', Boolean(stale))
+    node.style.setProperty('--pane-border', pane.borderColor)
+    const swatch = node.querySelector('.swatch')
+    if (swatch) {
+      swatch.style.background = pane.borderColor
+      swatch.title = `Border color ${pane.borderColor}`
+    }
+    const check = node.querySelector('.pane-check')
+    if (check) check.checked = state.selectedPaneIds.has(pane.id)
+    const title = node.querySelector('.pane-title')
+    if (title && document.activeElement !== title) {
+      const expected =
+        pane.title ||
+        pane.binding?.label ||
+        (pane.binding
+          ? `${pane.binding.kind} · ${pane.binding.workspaceName || pane.binding.workspaceId}`
+          : 'Pane')
+      if (title.value !== expected) title.value = expected
+    }
+  }
+}
+
+function normalizeScreenText(entry) {
+  if (!entry) return ''
+  let text = entry.text
+  if (text == null) return ''
+  // Never pretty-print objects into the pane — unwrap instead.
+  if (typeof text !== 'string') {
+    text = extractReadable(text)
+  }
+  text = String(text || '')
+  const trimmed = text.trim()
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ) {
+    try {
+      const extracted = extractReadable(JSON.parse(trimmed))
+      // Drop CLI/host envelopes entirely when unwrap yields nothing.
+      text = extracted || ''
+    } catch {
+      if (/"ok"\s*:|"result"\s*:|"accepted"\s*:|"terminal"\s*:/.test(trimmed)) {
+        text = ''
+      }
+    }
+  }
+  text = text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+  return text
+}
+
+function extractReadable(value, depth = 0) {
+  if (value == null || depth > 6) return ''
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ) {
+      try {
+        return extractReadable(JSON.parse(trimmed), depth + 1)
+      } catch {
+        return /"ok"\s*:|"result"\s*:|"accepted"\s*:/.test(trimmed) ? '' : value
+      }
+    }
+    return value
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  if (Array.isArray(value)) {
+    if (value.every((v) => typeof v === 'string' || typeof v === 'number')) {
+      return value.map(String).join('\n')
+    }
+    return value.map((v) => extractReadable(v, depth + 1)).filter(Boolean).join('\n')
+  }
+  if (typeof value === 'object') {
+    if (value.result != null) {
+      const fromResult = extractReadable(value.result, depth + 1)
+      if (fromResult) return fromResult
+    }
+    if (value.terminal != null) {
+      const fromTerm = extractReadable(value.terminal, depth + 1)
+      if (fromTerm) return fromTerm
+    }
+    if (Array.isArray(value.tail)) {
+      return value.tail
+        .map((line) => (typeof line === 'string' ? line : extractReadable(line, depth + 1)))
+        .join('\n')
+    }
+    if (typeof value.tail === 'string') return value.tail
+    if (Array.isArray(value.lines)) {
+      return value.lines
+        .map((line) => (typeof line === 'string' ? line : extractReadable(line, depth + 1)))
+        .join('\n')
+    }
+    for (const key of ['screen', 'text', 'output', 'content', 'data', 'draft', 'preview']) {
+      if (value[key] == null) continue
+      if (typeof value[key] === 'string' && value[key].trim()) return value[key]
+      const nested = extractReadable(value[key], depth + 1)
+      if (nested) return nested
+    }
+    if ('accepted' in value && Object.keys(value).length <= 3) return ''
+    if (value.error || value.message) return String(value.error || value.message)
+  }
+  return ''
+}
+
+function surfaceNeedsYou(binding) {
+  const byTerm = state.attention[`term:${binding.terminalId}`]
+  if (byTerm?.needsYou) return true
+  for (const value of Object.values(state.attention)) {
+    if (value?.terminalId === binding.terminalId && value.needsYou) return true
+  }
+  return binding.agentState === 'blocked' || binding.agentState === 'waiting'
+}
+
+function selectPanes(paneId, event) {
+  if (event.shiftKey && state.anchorPaneId && state.layout) {
+    const ids = state.layout.panes.map((p) => p.id)
+    const a = ids.indexOf(state.anchorPaneId)
+    const b = ids.indexOf(paneId)
+    if (a >= 0 && b >= 0) {
+      const [lo, hi] = a < b ? [a, b] : [b, a]
+      state.selectedPaneIds = new Set(ids.slice(lo, hi + 1))
+    }
+  } else if (event.metaKey || event.ctrlKey) {
+    const next = new Set(state.selectedPaneIds)
+    if (next.has(paneId)) next.delete(paneId)
+    else next.add(paneId)
+    state.selectedPaneIds = next
+    state.anchorPaneId = paneId
+  } else {
+    state.selectedPaneIds = new Set([paneId])
+    state.anchorPaneId = paneId
+  }
+  patchPaneChrome()
+}
+
+function togglePaneSelected(paneId) {
+  const next = new Set(state.selectedPaneIds)
+  if (next.has(paneId)) next.delete(paneId)
+  else next.add(paneId)
+  state.selectedPaneIds = next
+  state.anchorPaneId = paneId
+  patchPaneChrome()
+}
+
+function updatePane(paneId, patch, { remount = false } = {}) {
+  if (!state.layout) return
+  state.layout = {
+    ...state.layout,
+    panes: state.layout.panes.map((pane) => (pane.id === paneId ? { ...pane, ...patch } : pane)),
+    activePresetId: null
+  }
+  if (remount || ('binding' in patch && (patch.binding === null || patch.binding))) {
+    remountGridDom()
+  } else {
+    patchPaneChrome()
+  }
+  schedulePersist()
+}
+
+function colorPanes(paneIds, color) {
+  if (!state.layout || !color) return
+  const set = new Set(paneIds)
+  state.layout = {
+    ...state.layout,
+    panes: state.layout.panes.map((pane) =>
+      set.has(pane.id) ? { ...pane, borderColor: color } : pane
+    ),
+    activePresetId: null
+  }
+  // Always sync border CSS var + dedicated swatch icons for every colored pane.
+  patchPaneChrome()
+  schedulePersist()
+}
+
+function selectionColorAnchor(paneIds) {
+  // Prefer the last selected pane that still exists in the grid (usually row 3 etc.).
+  for (let i = paneIds.length - 1; i >= 0; i -= 1) {
+    const swatch = el.grid.querySelector(
+      `[data-pane-id="${cssEscape(paneIds[i])}"] .swatch`
+    )
+    if (swatch) return swatch
+  }
+  return null
+}
+
+async function applyGrid(cols, rows) {
+  try {
+    const result = await request('omni.applyGrid', { cols, rows })
+    applySessionResult(result)
+    render(true)
+    await refreshScreens({ remount: false })
+  } catch (error) {
+    state.error = formatError(error)
+    updateStatus()
+  }
+}
+
+function schedulePersist() {
+  clearTimeout(persistTimer)
+  persistTimer = setTimeout(async () => {
+    try {
+      const result = await request('omni.setLayout', { layout: state.layout })
+      applySessionResult(result)
+      renderSessions()
+    } catch (error) {
+      state.error = formatError(error)
+      updateStatus()
+    }
+  }, 250)
+}
+
+function onCatalogDragStart(event) {
+  const id = event.currentTarget.getAttribute('data-id')
+  const item = state.catalog.find((c) => c.id === id)
+  if (!item?.terminalId) {
+    event.preventDefault()
+    return
+  }
+  state.drag = { type: 'catalog', item }
+  event.currentTarget.classList.add('dragging')
+  event.dataTransfer.effectAllowed = 'copy'
+  event.dataTransfer.setData('text/omni-surface', id)
+  event.dataTransfer.setData('text/plain', item.label)
+}
+
+function onPaneReorderDragStart(event) {
+  const paneId = event.currentTarget.getAttribute('data-pane-id')
+  state.drag = { type: 'pane', paneId }
+  event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer.setData('text/omni-pane', paneId)
+}
+
+function onDragEnd(event) {
+  event.currentTarget.classList.remove('dragging')
+  state.drag = null
+  el.grid.querySelectorAll('.pane.drop-target').forEach((n) => n.classList.remove('drop-target'))
+}
+
+function onPaneDragOver(event) {
+  if (!state.drag) return
+  event.preventDefault()
+  event.currentTarget.classList.add('drop-target')
+  event.dataTransfer.dropEffect = state.drag.type === 'pane' ? 'move' : 'copy'
+}
+
+function onPaneDragLeave(event) {
+  event.currentTarget.classList.remove('drop-target')
+}
+
+function onPaneDrop(event) {
+  event.preventDefault()
+  event.currentTarget.classList.remove('drop-target')
+  const targetId = event.currentTarget.getAttribute('data-pane-id')
+  if (!targetId || !state.layout) return
+
+  if (state.drag?.type === 'catalog' && state.drag.item) {
+    bindSurfaceToPane(targetId, state.drag.item)
+    return
+  }
+
+  const sourceId = state.drag?.paneId || event.dataTransfer.getData('text/omni-pane') || null
+  if (sourceId && sourceId !== targetId) shufflePanes(sourceId, targetId)
+}
+
+function onCatalogDoubleClick(event) {
+  const id = event.currentTarget.getAttribute('data-id')
+  const item = state.catalog.find((c) => c.id === id)
+  if (!item?.terminalId) {
+    if (item?.workspaceId) void request('omni.openWorkspace', { workspaceId: item.workspaceId })
+    return
+  }
+  const targetId =
+    [...state.selectedPaneIds][0] ||
+    state.layout?.panes.find((p) => !p.binding)?.id ||
+    state.layout?.panes[0]?.id
+  if (!targetId) return
+  bindSurfaceToPane(targetId, item)
+}
+
+function bindSurfaceToPane(paneId, item) {
+  updatePane(
+    paneId,
+    {
+      binding: {
+        workspaceId: item.workspaceId,
+        terminalId: item.terminalId,
+        kind: item.kind === 'workspace' ? 'terminal' : item.kind,
+        label: item.label,
+        projectName: item.projectName,
+        workspaceName: item.workspaceName,
+        hostId: item.hostId,
+        hostLabel: item.hostLabel,
+        hostKind: item.hostKind,
+        agent: item.agent,
+        agentState: item.agentState,
+        branch: item.branch,
+        sessionId: item.sessionId,
+        taskTitle: item.taskTitle
+      },
+      title: item.label
+    },
+    { remount: true }
+  )
+  state.selectedPaneIds = new Set([paneId])
+  state.anchorPaneId = paneId
+  void refreshScreens({ remount: false })
+}
+
+function shufflePanes(sourceId, targetId) {
+  const panes = [...state.layout.panes]
+  const si = panes.findIndex((p) => p.id === sourceId)
+  const ti = panes.findIndex((p) => p.id === targetId)
+  if (si < 0 || ti < 0) return
+  ;[panes[si], panes[ti]] = [panes[ti], panes[si]]
+  state.layout = { ...state.layout, panes, activePresetId: null }
+  remountGridDom()
+  schedulePersist()
+}
+
+function showColorPop(paneIds, anchor) {
+  const palette = state.borderPalette.length
+    ? state.borderPalette
+    : ['#3d9cf0', '#2ec4b6', '#f4a261', '#e76f51', '#a78bfa', '#84cc16', '#f472b6', '#38bdf8']
+  const currentColors = new Set(
+    (state.layout?.panes || [])
+      .filter((p) => paneIds.includes(p.id))
+      .map((p) => (p.borderColor || '').toLowerCase())
+  )
+  const count = paneIds.length
+  el.colorPop.innerHTML = `
+    <div class="color-pop-label">${count === 1 ? 'Color this pane' : `Color ${count} selected panes`}</div>
+    <div class="color-pop-grid">
+      ${palette
+        .map((color) => {
+          const active = currentColors.has(String(color).toLowerCase()) ? 'active' : ''
+          return `<button type="button" class="${active}" data-color="${escapeAttr(
+            color
+          )}" style="background:${escapeAttr(color)}" title="${escapeAttr(color)}"></button>`
+        })
+        .join('')}
+    </div>`
+  el.colorPop.classList.remove('hidden')
+  placeFixedPopover(el.colorPop, anchor)
+  el.colorPop.querySelectorAll('button[data-color]').forEach((button) => {
+    button.addEventListener('click', (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      colorPanes(paneIds, button.getAttribute('data-color'))
+      hideColorPop()
+    })
+  })
+}
+
+function placeFixedPopover(pop, anchor) {
+  // Use viewport coordinates with position:fixed (absolute + client rect was
+  // pinning the picker to the top/"first row" of the panel).
+  const rect = anchor.getBoundingClientRect()
+  pop.style.left = '0px'
+  pop.style.top = '0px'
+  const popRect = pop.getBoundingClientRect()
+  const gap = 8
+  let left = rect.left
+  let top = rect.bottom + gap
+  if (left + popRect.width > window.innerWidth - 8) {
+    left = Math.max(8, window.innerWidth - popRect.width - 8)
+  }
+  if (top + popRect.height > window.innerHeight - 8) {
+    top = Math.max(8, rect.top - popRect.height - gap)
+  }
+  if (left < 8) left = 8
+  pop.style.left = `${Math.round(left)}px`
+  pop.style.top = `${Math.round(top)}px`
+}
+
+function hideColorPop() {
+  el.colorPop.classList.add('hidden')
+  el.colorPop.innerHTML = ''
+}
+
+function showCtxMenu(x, y, paneId) {
+  const pane = state.layout?.panes.find((p) => p.id === paneId)
+  el.ctxMenu.dataset.paneId = paneId
+  el.ctxMenu.innerHTML = `
+    <button type="button" data-ctx="focus">Focus terminal (keep OmniView)</button>
+    <button type="button" data-ctx="focus-open">Open workspace in Orca</button>
+    <button type="button" data-ctx="copy-context" ${pane?.binding ? '' : 'disabled'}>Copy context</button>
+    <button type="button" data-ctx="copy-ids" ${pane?.binding ? '' : 'disabled'}>Copy terminal / workspace ids</button>
+    <hr />
+    <button type="button" data-ctx="color">Color selected…</button>
+    <button type="button" data-ctx="clear" ${pane?.binding ? '' : 'disabled'}>Clear binding</button>
+    <button type="button" data-ctx="remove">Remove pane</button>
+  `
+  el.ctxMenu.classList.remove('hidden')
+  el.ctxMenu.style.left = `${Math.min(x, window.innerWidth - 280)}px`
+  el.ctxMenu.style.top = `${Math.min(y, window.innerHeight - 220)}px`
+}
+
+function hideCtxMenu() {
+  el.ctxMenu.classList.add('hidden')
+  el.ctxMenu.innerHTML = ''
+}
+
+async function onCtxMenuClick(event) {
+  const action = event.target?.getAttribute?.('data-ctx')
+  if (!action) return
+  const paneId = el.ctxMenu.dataset.paneId
+  hideCtxMenu()
+  const pane = state.layout?.panes.find((p) => p.id === paneId)
+  if (action === 'focus') {
+    await openInOrca(paneId, { openWorkspace: false })
+    return
+  }
+  if (action === 'focus-open') {
+    await openInOrca(paneId, { openWorkspace: true })
+    return
+  }
+  if (action === 'copy-context' && pane?.binding) {
+    try {
+      const { text } = await request('omni.copyContext', {
+        terminalId: pane.binding.terminalId,
+        workspaceId: pane.binding.workspaceId,
+        hostId: pane.binding.hostId,
+        label: pane.binding.label,
+        kind: pane.binding.kind,
+        branch: pane.binding.branch,
+        projectName: pane.binding.projectName,
+        workspaceName: pane.binding.workspaceName
+      })
+      await copyText(text)
+      state.error = null
+      el.status.textContent = 'Context copied'
+    } catch (error) {
+      state.error = formatError(error)
+      updateStatus()
+    }
+    return
+  }
+  if (action === 'copy-ids' && pane?.binding) {
+    await copyText(
+      `terminalId: ${pane.binding.terminalId}\nworkspaceId: ${pane.binding.workspaceId}`
+    )
+    el.status.textContent = 'Ids copied'
+    return
+  }
+  if (action === 'color') {
+    const ids =
+      state.selectedPaneIds.size > 0 ? [...state.selectedPaneIds] : paneId ? [paneId] : []
+    const anchor = el.grid.querySelector(`[data-pane-id="${cssEscape(paneId)}"] .swatch`)
+    if (anchor) showColorPop(ids, anchor)
+    return
+  }
+  if (action === 'clear') {
+    updatePane(paneId, { binding: null, title: '' }, { remount: true })
+    return
+  }
+  if (action === 'remove') {
+    try {
+      const { layout } = await request('omni.removePane', { id: paneId })
+      state.layout = layout
+      state.selectedPaneIds.delete(paneId)
+      render(true)
+    } catch (error) {
+      state.error = formatError(error)
+      updateStatus()
+    }
+  }
+}
+
+async function openInOrca(paneId, { openWorkspace = false } = {}) {
+  const pane = state.layout?.panes.find((p) => p.id === paneId)
+  if (!pane?.binding) return
+  try {
+    // Soft focus keeps OmniView mounted; hard openWorkspace can hide the panel
+    // for some harnesses (noticed with Copilot).
+    await request('omni.focus', {
+      terminalId: pane.binding.terminalId,
+      workspaceId: pane.binding.workspaceId,
+      openWorkspace
+    })
+  } catch (error) {
+    state.error = formatError(error)
+    updateStatus()
+  }
+}
+
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text)
+    return
+  }
+  const ta = document.createElement('textarea')
+  ta.value = text
+  document.body.appendChild(ta)
+  ta.select()
+  document.execCommand('copy')
+  ta.remove()
+}
+
+function startPolling() {
+  stopPolling()
+  const tick = async () => {
+    await refreshScreens({ remount: false })
+    pollTimer = setTimeout(tick, state.pollMs)
+  }
+  pollTimer = setTimeout(tick, 400)
+}
+
+function stopPolling() {
+  clearTimeout(pollTimer)
+  pollTimer = null
+}
+
+function startFleetSync() {
+  stopFleetSync()
+  if (!state.liveFleet) return
+  const tick = async () => {
+    await refreshFleet(false)
+    fleetTimer = setTimeout(tick, Math.max(state.fleetMs || 5000, 2000))
+  }
+  fleetTimer = setTimeout(tick, 2000)
+}
+
+function stopFleetSync() {
+  clearTimeout(fleetTimer)
+  fleetTimer = null
+}
+
+async function refreshFleet(manual) {
+  try {
+    const result = await request('omni.refreshCatalog')
+    state.catalog = result.catalog || []
+    state.meta = result.meta || state.meta
+    state.lastFleetAt = result.at || Date.now()
+    applySessionResult(result)
+    syncBindingsFromCatalog()
+    renderSessions()
+    renderRail()
+    // Stale status may change after fleet refresh — remount if any pane is stale/ok flipped.
+    remountGridDom()
+    if (manual) state.error = null
+    updateStatus()
+  } catch (error) {
+    state.error = formatError(error)
+    updateStatus()
+  }
+}
+
+async function refreshScreens({ remount = false } = {}) {
+  const ids = (state.layout?.panes || []).map((p) => p.binding?.terminalId).filter(Boolean)
+  if (ids.length === 0) {
+    state.screens = {}
+    if (remount) remountGridDom()
+    else patchScreens()
+    return
+  }
+  try {
+    const result = await request('omni.readScreens', { terminalIds: ids }, 20000)
+    const screens = result?.screens || result || {}
+    /** @type {Record<string, { text: string, source?: string }>} */
+    const normalized = {}
+    for (const [id, value] of Object.entries(screens)) {
+      if (value && typeof value === 'object' && 'text' in value) {
+        normalized[id] = {
+          text: normalizeScreenText(value),
+          source: value.source
+        }
+      } else {
+        normalized[id] = { text: normalizeScreenText({ text: value }), source: 'unknown' }
+      }
+    }
+    state.screens = normalized
+    if (remount) remountGridDom()
+    else patchScreens()
+    updateStatus()
+  } catch (error) {
+    state.error = formatError(error)
+    updateStatus()
+  }
+}
+
+function updateStatus() {
+  const bound = (state.layout?.panes || []).filter((p) => p.binding).length
+  const needs = (state.layout?.panes || []).filter(
+    (p) => p.binding && surfaceNeedsYou(p.binding)
+  ).length
+  const sync = state.lastFleetAt
+    ? `synced ${Math.max(0, Math.round((Date.now() - state.lastFleetAt) / 1000))}s ago`
+    : 'not synced'
+  const parts = [
+    `${state.catalog.length} fleet`,
+    `${bound}/${state.layout?.panes.length || 0} panes`,
+    state.layout?.mode === 'flexible' ? 'flexible' : `${state.layout?.cols}×${state.layout?.rows}`,
+    state.liveFleet ? `live · ${sync}` : `manual · ${sync}`
+  ]
+  if (state.selectedPaneIds.size > 1) parts.push(`${state.selectedPaneIds.size} selected`)
+  if (needs > 0) parts.push(`${needs} need you`)
+  if (state.error) parts.push(state.error)
+  el.status.textContent = parts.join(' · ')
+  el.status.classList.toggle('warn', needs > 0 || Boolean(state.error))
+}
+
+function suggestSessionName() {
+  return `Session ${(state.store?.sessions || state.layout?.sessions || []).length + 1}`
+}
+
+function syncBindingsFromCatalog() {
+  if (!state.layout) return
+  let changed = false
+  const panes = state.layout.panes.map((pane) => {
+    if (!pane.binding?.terminalId) return pane
+    const match = state.catalog.find((c) => c.terminalId === pane.binding.terminalId)
+    if (!match) return pane
+    changed = true
+    return {
+      ...pane,
+      binding: {
+        ...pane.binding,
+        label: match.label || pane.binding.label,
+        agent: match.agent,
+        agentState: match.agentState,
+        projectName: match.projectName,
+        workspaceName: match.workspaceName,
+        hostId: match.hostId,
+        hostLabel: match.hostLabel,
+        hostKind: match.hostKind,
+        branch: match.branch,
+        sessionId: match.sessionId,
+        taskTitle: match.taskTitle,
+        kind: match.kind === 'workspace' ? pane.binding.kind : match.kind
+      }
+    }
+  })
+  if (changed) state.layout = { ...state.layout, panes }
+}
+
+function shortHost(host) {
+  const s = String(host)
+  if (s.length <= 18) return s
+  return `${s.slice(0, 8)}…${s.slice(-6)}`
+}
+
+async function request(name, input, timeoutMs = 30000) {
+  state.busy = true
+  try {
+    if (orca.plugin?.request) {
+      return await orca.plugin.request(name, input || {}, { timeoutMs })
+    }
+    const result = await orca.host.call('plugin.request', {
+      name,
+      input: input || {},
+      timeoutMs
+    })
+    return result?.output ?? result
+  } finally {
+    state.busy = false
+  }
+}
+
+function formatError(error) {
+  if (!error) return 'Unknown error'
+  const code = error.code ? `${error.code}: ` : ''
+  return `${code}${error.message || String(error)}`
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function escapeAttr(value) {
+  return escapeHtml(value).replace(/'/g, '&#39;')
+}
+
+function cssEscape(value) {
+  if (window.CSS?.escape) return CSS.escape(value)
+  return String(value).replace(/"/g, '\\"')
+}
