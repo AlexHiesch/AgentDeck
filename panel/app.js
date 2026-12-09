@@ -7,15 +7,41 @@
 
 /** @typedef {{ id: string, title: string, borderColor: string, binding: object | null }} Pane */
 
+const COMPOSE_HISTORY_KEY = 'omni.composeHistory'
+const COMPOSE_UNSENT_KEY = 'omni.composeUnsent'
+const SCREEN_CACHE_MAX = 64
+
+function loadLocal(key, fallback) {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || 'null')
+    return value && typeof value === 'object' ? value : fallback
+  } catch {
+    return fallback
+  }
+}
+
+const saveTimers = {}
+function saveLocal(key, value) {
+  clearTimeout(saveTimers[key])
+  saveTimers[key] = setTimeout(() => {
+    try {
+      localStorage.setItem(key, JSON.stringify(value))
+    } catch {
+      /* storage is best effort */
+    }
+  }, 300)
+}
+
 const state = {
   layout: null,
   store: null,
   catalog: [],
   meta: null,
   attention: {},
+  /** screenKey → { text, source, state, rev, at }; kept across session switches. */
   screens: {},
   pollMs: 1500,
-  fleetMs: 5000,
+  fleetMs: 15000,
   borderPalette: [],
   maxPanes: 16,
   selectedPaneIds: new Set(),
@@ -35,20 +61,25 @@ const state = {
   sessionsWired: false,
   /** Manual text zoom percent (50–160). Combined with auto density for large grids. */
   textZoom: 100,
-  /** terminalId → { fingerprint, changedAt, quietAt } for activity signals */
+  /** screenKey → { fingerprint, changedAt } for activity signals */
   activity: {},
   /** paneId → prior compose lines (newest last) */
-  composeHistory: {},
+  composeHistory: loadLocal(COMPOSE_HISTORY_KEY, {}),
   /** paneId → index while browsing history (-1 = drafting) */
   composeHistIdx: {},
   /** paneId → draft text saved while browsing history */
   composeDraft: {},
+  /** paneId → text typed but not sent, restored when the panel is shown again */
+  composeUnsent: loadLocal(COMPOSE_UNSENT_KEY, {}),
   /** sessionId → last known full layout for instant tab switches */
   sessionLayouts: {}
 }
 
 let pollTimer = null
+let pollFrame = null
 let fleetTimer = null
+let screensInflight = false
+let lastRailHtml = null
 let persistTimer = null
 let persistChain = Promise.resolve()
 let sessionOpChain = Promise.resolve()
@@ -66,6 +97,7 @@ const el = {
   colorPop: document.getElementById('color-pop'),
   ctxMenu: document.getElementById('ctx-menu'),
   fleetMeta: document.getElementById('fleet-meta'),
+  fleetRoutes: document.getElementById('fleet-routes'),
   liveToggle: document.getElementById('live-toggle'),
   modal: document.getElementById('session-modal'),
   modalTitle: document.getElementById('session-modal-title'),
@@ -102,6 +134,7 @@ async function boot() {
   if (orca.plugin?.on) {
     unsubs.push(
       orca.plugin.on('omni.catalog', (payload) => {
+        const before = layoutSignature(state.layout)
         state.catalog = payload.catalog || []
         state.meta = payload.meta || state.meta
         state.lastFleetAt = payload.at || Date.now()
@@ -116,11 +149,15 @@ async function boot() {
             activeSessionId: state.store?.activeSessionId || payload.store.activeSessionId
           }
         }
-        syncBindingsFromCatalog()
+        applyFleetToGrid(before)
         renderSessions()
         renderRail()
-        patchPaneChrome()
         updateStatus()
+      })
+    )
+    unsubs.push(
+      orca.plugin.on('omni.screens', (payload) => {
+        ingestScreens(payload?.screens)
       })
     )
     unsubs.push(
@@ -162,7 +199,7 @@ function wireChrome() {
       applySessionResult(result)
       state.dirty = false
       render(true)
-      await refreshScreens({ remount: false })
+      await refreshScreens()
     } catch (error) {
       state.error = formatError(error)
       updateStatus()
@@ -180,7 +217,7 @@ function wireChrome() {
       state.dirty = false
       state.selectedPaneIds.delete(id)
       render(true)
-      await refreshScreens({ remount: false })
+      await refreshScreens()
     } catch (error) {
       state.error = formatError(error)
       updateStatus()
@@ -276,9 +313,8 @@ function wireSessionChrome() {
       applySessionResult(result)
       state.dirty = false
       state.selectedPaneIds.clear()
-      pruneScreensToLayout()
       render(true)
-      void refreshScreens({ remount: false })
+      void refreshScreens()
     })
   })
 
@@ -290,9 +326,8 @@ function wireSessionChrome() {
       applySessionResult(result)
       state.dirty = false
       state.selectedPaneIds.clear()
-      pruneScreensToLayout()
       render(true)
-      void refreshScreens({ remount: false })
+      void refreshScreens()
     })
   })
 
@@ -338,9 +373,8 @@ function wireSessionChrome() {
       applySessionResult(result)
       state.dirty = false
       state.selectedPaneIds.clear()
-      pruneScreensToLayout()
       render(true)
-      void refreshScreens({ remount: false })
+      void refreshScreens()
     })
   })
 }
@@ -478,7 +512,8 @@ function applySnapshot(snapshot) {
   state.meta = snapshot.meta || null
   state.attention = snapshot.attention || {}
   state.pollMs = snapshot.pollMs || 1500
-  state.fleetMs = snapshot.fleetMs || 5000
+  state.fleetMs = snapshot.fleetMs || 0
+  state.lastFleetAt = snapshot.at || null
   state.borderPalette = snapshot.borderPalette || []
   state.maxPanes = snapshot.maxPanes || 16
   if (snapshot.ui?.textZoom != null) {
@@ -510,15 +545,34 @@ function cloneLayout(layout) {
   return JSON.parse(JSON.stringify(layout))
 }
 
-function pruneScreensToLayout() {
-  const keep = new Set(
-    (state.layout?.panes || []).map((p) => p.binding?.terminalId).filter(Boolean)
-  )
-  const next = {}
-  for (const [id, screen] of Object.entries(state.screens || {})) {
-    if (keep.has(id)) next[id] = screen
+/** What a pane reads: a terminal, a chat, or a bot (its Home Chat). Matches the worker's key. */
+function screenKey(binding) {
+  if (!binding) return null
+  if (binding.terminalId) return String(binding.terminalId)
+  if (binding.chatId) return `chat:${binding.chatId}`
+  if (binding.kind === 'bot' && binding.botAddress) {
+    return `bot:${binding.botOn || 'local'}:${binding.botAddress}`
   }
-  state.screens = next
+  return null
+}
+
+function screenTarget(binding) {
+  return {
+    terminalId: binding.terminalId || undefined,
+    chatId: binding.chatId || undefined,
+    botAddress: binding.botAddress || undefined,
+    botOn: binding.botOn || undefined,
+    hostId: binding.hostId || undefined
+  }
+}
+
+/** A conversation rather than a terminal: an agent started as a chat, or a bot. */
+function isChatBinding(binding) {
+  return Boolean(binding && !binding.terminalId && screenKey(binding))
+}
+
+function isRemoteSurface(item) {
+  return Boolean(item?.hostKind && item.hostKind !== 'local')
 }
 
 function wireZoomChrome() {
@@ -639,25 +693,26 @@ function renderSessions() {
       const current = activeSessionId()
       if (!id || id === current) return
       void runSessionOp(async () => {
+        await flushPersist()
         rememberActiveLayout()
-        // Paint cached board immediately so the tab feels instant.
-        if (state.sessionLayouts[id]) {
+        // Paint the cached board (and its cached screens) before the worker answers.
+        const painted = Boolean(state.sessionLayouts[id])
+        if (painted) {
           state.layout = cloneLayout(state.sessionLayouts[id])
           if (state.store) state.store = { ...state.store, activeSessionId: id }
           state.selectedPaneIds.clear()
-          pruneScreensToLayout()
           render(true)
-          applyTextZoom()
+          void refreshScreens()
         }
+        const before = layoutSignature(state.layout)
         const result = await request('omni.switchSession', { id })
         applySessionResult(result)
         state.dirty = false
         state.selectedPaneIds.clear()
-        pruneScreensToLayout()
-        render(true)
-        applyTextZoom()
-        // Screen reads are slow — never hold the session busy spinner for them.
-        void refreshScreens({ remount: false })
+        // Only rebuild the grid when the stored board differs from what is already shown.
+        const same = painted && layoutSignature(state.layout) === before
+        render(!same)
+        if (!same) void refreshScreens()
       })
     })
   }
@@ -706,44 +761,44 @@ function renderRail() {
     groups.get(key).push(item)
   }
 
-  if (el.fleetMeta) {
-    const m = state.meta
-    el.fleetMeta.textContent = m
-      ? `${m.agents || 0} agents · ${m.bots || 0} bots · ${m.terminals || 0} terms · ${m.localWorkspaces || 0} local · ${m.remoteWorkspaces || 0} remote`
-      : 'Fleet'
-  }
+  renderFleetMeta()
 
+  let html
   if (groups.size === 0) {
-    const remoteEmpty = state.hostFilter === 'remote'
-    const botEmpty = state.kindFilter === 'bot'
     const hints = []
-    if (remoteEmpty) {
+    if (state.hostFilter === 'remote') {
       hints.push(
-        'No remote surfaces yet. OmniView scans each host from <code>orca host list</code> with <code>worktree ps</code> / <code>agent list</code> (paired servers need their own route — not <code>--environment local</code>). Try Refresh fleet, or clear the Remote filter.'
+        'No surfaces on a paired server. OmniView asks each server from <code>orca host list</code> for its terminals, chats and bots; the line above shows which ones answered.'
       )
     }
-    if (botEmpty) {
+    if (state.kindFilter === 'bot') {
       hints.push(
-        'No bots in the fleet yet. OmniView reads <code>orca bot list</code>, <code>orchestration worker-list</code>, and bot workers. If the fleet meta shows CLI errors, the plugin worker cannot see the <code>orca</code> binary — restart Orca after install, then Refresh fleet.'
+        'No bots listed. They come from <code>orca bot list</code>; if the line above shows a CLI error, restart Orca so the plugin can find the <code>orca</code> command.'
       )
     }
-    if (!hints.length) hints.push('No surfaces match. Refresh fleet or clear filters.')
-    if (state.meta?.warnings?.length) {
-      hints.push(state.meta.warnings[0])
+    if (!hints.length) {
+      hints.push(
+        state.meta?.partial
+          ? 'Scanning paired servers and bots…'
+          : 'No surfaces match. Refresh fleet or clear the filters.'
+      )
     }
-    el.railList.innerHTML = `<div class="hint empty-hint">${hints.join('<br/><br/>')}</div>`
-    return
-  }
-
-  el.railList.innerHTML = [...groups.entries()]
-    .map(
-      ([name, surfaces]) => `<div class="group">
+    for (const warning of (state.meta?.warnings || []).slice(0, 3)) hints.push(escapeHtml(warning))
+    html = `<div class="hint empty-hint">${hints.join('<br/><br/>')}</div>`
+  } else {
+    html = [...groups.entries()]
+      .map(
+        ([name, surfaces]) => `<div class="group">
         <div class="group-title">${escapeHtml(name)}</div>
         ${surfaces.map(renderSurfaceCard).join('')}
       </div>`
-    )
-    .join('')
-
+      )
+      .join('')
+  }
+  // The rail re-renders on every fleet message; skip the DOM work when nothing changed.
+  if (html === lastRailHtml) return
+  lastRailHtml = html
+  el.railList.innerHTML = html
   el.railList.querySelectorAll('.surface').forEach((node) => {
     node.addEventListener('dragstart', onCatalogDragStart)
     node.addEventListener('dragend', onDragEnd)
@@ -751,32 +806,81 @@ function renderRail() {
   })
 }
 
+function renderFleetMeta() {
+  const m = state.meta
+  if (el.fleetMeta) {
+    el.fleetMeta.textContent = m
+      ? `${m.agents || 0} agents · ${m.bots || 0} bots · ${m.terminals || 0} terms${
+          m.stale ? ' · from last session, refreshing…' : ''
+        }`
+      : 'Fleet'
+  }
+  if (!el.fleetRoutes) return
+  const cli = m?.cli
+  const parts = []
+  for (const route of cli?.routes || []) {
+    parts.push(
+      `<span class="route ${route.ok ? 'ok' : 'bad'}" title="${escapeAttr(
+        route.ok
+          ? `${route.label}: ${route.surfaces} surfaces in ${route.ms} ms`
+          : `${route.label}: ${route.error || 'did not answer'}`
+      )}">${escapeHtml(route.label)} ${route.ok ? route.surfaces : '✗'}</span>`
+    )
+  }
+  if (cli?.bots && !cli.bots.ok) {
+    parts.push(
+      `<span class="route bad" title="${escapeAttr(cli.bots.error || 'bot list failed')}">bots ✗</span>`
+    )
+  }
+  for (const name of cli?.bots?.unreachable || []) {
+    parts.push(
+      `<span class="route bad" title="Orca could not reach this server's bots">${escapeHtml(name)} bots ✗</span>`
+    )
+  }
+  if (cli?.ok === false && !parts.length) {
+    parts.push(
+      `<span class="route bad" title="${escapeAttr(cli.error || '')}">orca CLI unavailable</span>`
+    )
+  } else if (m?.partial || cli?.scanning) {
+    parts.push('<span class="route">scanning…</span>')
+  }
+  if (cli?.callsPerMinute != null) {
+    parts.push(
+      `<span class="route" title="orca CLI processes OmniView started in the last minute">${cli.callsPerMinute} cli/min</span>`
+    )
+  }
+  el.fleetRoutes.innerHTML = parts.join('')
+}
+
 function renderSurfaceCard(item) {
-  const needs = item.agentState === 'blocked' || item.agentState === 'waiting'
+  if (!isBindableSurface(item)) return ''
   const agent = agentShortName(item.agent)
   const sub = [agent, item.workspaceName, item.branch, item.taskTitle]
     .filter(Boolean)
     .filter((part, i, arr) => arr.indexOf(part) === i)
     .join(' · ')
-  const bindable = Boolean(item.terminalId) || (item.kind === 'bot' && Boolean(item.botAddress || item.sessionId))
-  if (!bindable) return ''
   const badge = surfaceBadge(item)
-  const modeHint = !item.terminalId && item.kind === 'bot' ? ' · chat bot' : ''
+  const tags = []
+  if (!item.terminalId) tags.push('<span class="tag chat">chat</span>')
+  if (isRemoteSurface(item)) {
+    tags.push(
+      `<span class="tag remote" title="${escapeAttr(item.hostLabel || item.hostId)}">${escapeHtml(
+        shortHost(item.hostLabel || item.hostId)
+      )}</span>`
+    )
+  }
+  const stateBadge = item.agentState
+    ? `<span class="badge state-${escapeAttr(item.agentState)}">${escapeHtml(item.agentState)}</span>`
+    : ''
   return `<button class="surface" draggable="true" data-id="${escapeAttr(item.id)}" type="button" title="${escapeAttr(
-    `${item.label} · ${badge.title}${modeHint}`
+    `${item.label} · ${badge.title} · ${item.hostLabel || 'Local'}${item.terminalId ? '' : ' · chat'}`
   )}">
-    <span class="kind ${escapeAttr(badge.className)}" title="${escapeAttr(badge.title)}">${escapeHtml(
-      badge.glyph
-    )}</span>
+    ${badgeHtml(badge)}
     <span class="surface-meta">
       <span class="surface-label">${escapeHtml(item.label)}</span>
-      <span class="surface-sub">${escapeHtml(sub || (item.kind === 'bot' ? 'bot chat' : ''))}</span>
+      <span class="surface-sub">${tags.join('')}${escapeHtml(sub || item.hostLabel || '')}</span>
     </span>
-    ${
-      needs
-        ? '<span class="badge needs">needs you</span>'
-        : `<span class="badge">${escapeHtml(agent || item.kind)}</span>`
-    }
+    <span class="surface-tags">${stateBadge}</span>
   </button>`
 }
 
@@ -851,21 +955,95 @@ function agentGlyph(agent) {
   return map[short] || short.slice(0, 2).replace(/^./, (c) => c.toUpperCase())
 }
 
+/** The id Orca's own icon set uses for an agent, or null when it ships none. */
+function agentIconId(agent) {
+  const raw = String(agent || '').trim().toLowerCase()
+  if (!raw) return null
+  const svgs = window.OMNI_AGENT_SVG || {}
+  const pngs = window.OMNI_AGENT_PNG || []
+  const has = (id) => Boolean(svgs[id]) || pngs.includes(id)
+  const alias = { opencode2: 'opencode', 'claude-agent-teams': 'claude', dsb: 'dsh', gpt: 'codex', openai: 'codex' }
+  if (alias[raw]) return alias[raw]
+  if (has(raw)) return raw
+  const short = agentShortName(agent)
+  if (short && alias[short]) return alias[short]
+  return short && has(short) ? short : null
+}
+
+function agentIconHtml(agent) {
+  const id = agentIconId(agent)
+  if (!id) return null
+  const svg = (window.OMNI_AGENT_SVG || {})[id]
+  if (svg) return svg
+  const data = (window.OMNI_AGENT_DATA || {})[id]
+  const src = data || `./icons/agents/${escapeAttr(id)}.png`
+  return `<img src="${escapeAttr(src)}" alt="" draggable="false" />`
+}
+
+/** The picture a bot's owner gave it. Orca only lets OmniView read it for bots on this computer. */
+function botAvatarFor(item) {
+  if (!item?.botAddress || isRemoteSurface(item) || item.botOn) return null
+  return state.meta?.botAvatars?.[`local:${String(item.botAddress).toLowerCase()}`] || null
+}
+
+function botIconHtml(item) {
+  const avatar = botAvatarFor(item)
+  const tile = (inner, color) =>
+    `<span class="avatar-tile" style="background:${escapeAttr(color || '#b3dbf4')}">${inner}</span>`
+  if (avatar?.kind === 'mascot' && (window.OMNI_BOT_MASCOTS || []).includes(avatar.id)) {
+    const data = (window.OMNI_BOT_DATA || {})[avatar.id]
+    const src = data || `./icons/mascots/${escapeAttr(avatar.id)}.webp`
+    return tile(
+      `<img src="${escapeAttr(src)}" alt="" draggable="false" />`,
+      avatar.color
+    )
+  }
+  if (avatar?.kind === 'image' && String(avatar.src || '').startsWith('data:image/')) {
+    return `<img class="avatar-photo" src="${escapeAttr(avatar.src)}" alt="" draggable="false" />`
+  }
+  if (avatar?.kind === 'emoji' && avatar.emoji) {
+    return tile(`<span class="avatar-emoji">${escapeHtml(avatar.emoji)}</span>`, avatar.color)
+  }
+  return null
+}
+
+/** @returns {{ glyph: string, className: string, title: string, icon: string | null }} */
 function surfaceBadge(item) {
   if (item?.kind === 'bot') {
-    return { glyph: 'B', className: 'bot', title: item.botAddress || item.label || 'Bot' }
+    const name = item.botAddress || item.label || 'Bot'
+    return {
+      // Without a picture, the bot's initial tells two bots apart better than a generic B.
+      glyph: String(name).trim().charAt(0).toUpperCase() || 'B',
+      className: 'bot',
+      title: `Bot ${name}${item.agent ? ` · ${item.agent}` : ''}`,
+      icon: botIconHtml(item)
+    }
   }
   // Prefer harness badge even if kind was still "terminal" before reclassify.
   const short = agentShortName(item?.agent)
   if (short || item?.kind === 'agent') {
-    const glyph = agentGlyph(item?.agent) || 'A'
     return {
-      glyph,
+      glyph: agentGlyph(item?.agent) || 'A',
       className: short ? `agent agent-${short}` : 'agent',
-      title: item?.agent || 'Agent'
+      title: item?.agent || 'Agent',
+      icon: agentIconHtml(item?.agent)
     }
   }
-  return { glyph: 'T', className: 'terminal', title: 'Terminal' }
+  return { glyph: 'T', className: 'terminal', title: 'Terminal', icon: null }
+}
+
+function badgeInner(badge) {
+  return badge.icon || escapeHtml(badge.glyph)
+}
+
+function badgeClass(badge) {
+  return `kind ${badge.className}${badge.icon ? ' has-icon' : ''}`
+}
+
+function badgeHtml(badge, extraClass = '') {
+  return `<span class="${extraClass ? `${extraClass} ` : ''}${escapeAttr(badgeClass(badge))}" title="${escapeAttr(
+    badge.title
+  )}">${badgeInner(badge)}</span>`
 }
 
 /** Live source line — survives nickname renames. */
@@ -874,12 +1052,13 @@ function paneIdentityText(binding) {
   const parts = [
     agentShortName(binding.agent) ||
       (binding.kind === 'bot' ? 'bot' : binding.kind === 'terminal' ? 'term' : binding.kind),
+    binding.kind === 'bot' && binding.botAddress && binding.botAddress !== binding.label
+      ? binding.botAddress
+      : null,
     binding.label && binding.label !== binding.workspaceName ? binding.label : null,
     binding.workspaceName,
     binding.branch,
-    binding.hostKind && binding.hostKind !== 'local'
-      ? shortHost(binding.hostLabel || binding.hostId)
-      : null
+    isRemoteSurface(binding) ? shortHost(binding.hostLabel || binding.hostId) : null
   ].filter(Boolean)
   // De-dupe adjacent repeats (label often equals workspaceName).
   const out = []
@@ -951,8 +1130,10 @@ function renderPaneShell(pane) {
   const badge = binding ? surfaceBadge(binding) : null
   const harness = binding?.agent || ''
   const host = binding?.hostLabel || binding?.hostId || ''
-  const liveTerminal = Boolean(binding?.terminalId) && !stale
-  const botChat = Boolean(binding && !binding.terminalId && binding.kind === 'bot' && binding.botAddress)
+  const key = screenKey(binding)
+  const live = Boolean(key) && !stale
+  const chat = isChatBinding(binding)
+  const cached = key ? state.screens[key] : null
   const nicknamed =
     Boolean(pane.title && String(pane.title).trim()) &&
     pane.title.trim() !== (binding?.label || '').trim()
@@ -965,13 +1146,7 @@ function renderPaneShell(pane) {
       <button class="swatch" type="button" title="Border color" style="background:${escapeAttr(
         pane.borderColor
       )}"></button>
-      ${
-        badge
-          ? `<span class="pane-badge kind ${escapeAttr(badge.className)}" title="${escapeAttr(
-              badge.title
-            )}">${escapeHtml(badge.glyph)}</span>`
-          : ''
-      }
+      ${badge ? badgeHtml(badge, 'pane-badge') : ''}
       <div class="pane-titles">
         <input class="pane-title" value="${escapeAttr(title)}" placeholder="Nickname (source stays below)" title="${escapeAttr(
           nicknamed
@@ -998,10 +1173,16 @@ function renderPaneShell(pane) {
               )}</span></span>`
             : ''
         }
-        ${host ? `<span class="host-chip dense-hide" title="Host">${escapeHtml(shortHost(host))}</span>` : ''}
-        <button class="icon-btn" type="button" data-action="focus" title="Focus terminal (keep OmniView)" ${
-          liveTerminal ? '' : 'disabled'
-        }>↗</button>
+        ${
+          host
+            ? `<span class="host-chip ${isRemoteSurface(binding) ? 'remote' : 'dense-hide'}" title="${escapeAttr(
+                isRemoteSurface(binding) ? `Runs on ${host}` : 'Runs on this computer'
+              )}">${escapeHtml(shortHost(host))}</span>`
+            : ''
+        }
+        <button class="icon-btn" type="button" data-action="focus" title="${
+          chat ? 'Open this chat in Orca' : 'Focus terminal (keep OmniView)'
+        }" ${live ? '' : 'disabled'}>↗</button>
         <button class="icon-btn" type="button" data-action="clear" title="Clear pane">×</button>
       </div>
     </header>
@@ -1009,44 +1190,39 @@ function renderPaneShell(pane) {
       ${
         stale
           ? renderStaleBody(pane, stale)
-          : liveTerminal
+          : live
             ? `<div class="term">
                <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="term-label">${escapeHtml(
-                 agentShortName(harness) || binding.kind
+                 chat
+                   ? binding.kind === 'bot'
+                     ? `${binding.botAddress || 'bot'} · chat`
+                     : `${agentShortName(harness) || 'agent'} · chat`
+                   : agentShortName(harness) || binding.kind
                )}${identity ? ` · ${escapeHtml(binding.workspaceName || binding.label || '')}` : ''}</span></div>
-               <pre class="screen" data-terminal-id="${escapeAttr(
-                 binding.terminalId
-               )}">… waiting for output</pre>
+               <pre class="screen ${chat ? 'chat' : ''}" data-screen-key="${escapeAttr(key)}">${escapeHtml(
+                 cached?.text || (chat ? '… loading conversation' : '… waiting for output')
+               )}</pre>
                <div class="pane-compose prompt-line">
                  <span class="prompt-glyph" aria-hidden="true">❯</span>
-                 <input class="compose-input" placeholder="prompt or /command — Enter sends into the live session" />
+                 <input class="compose-input" placeholder="${escapeAttr(
+                   chat
+                     ? `message ${binding.kind === 'bot' ? binding.botAddress || 'the bot' : 'the agent'} — Enter sends`
+                     : 'prompt or /command — Enter sends into the live session'
+                 )}" value="${escapeAttr(state.composeUnsent[pane.id] || '')}" />
                  <button type="button" class="btn send-btn" data-action="send">Send</button>
                </div>
-               <div class="harness-hint">Typed prompts and slash commands go to the real session. Native handoff / copy-context: ↗ or right-click.</div>
+               <div class="harness-hint">${
+                 chat
+                   ? 'This is the conversation itself; a chat has no terminal. Messages are sent as you. ↗ opens it in Orca.'
+                   : 'Typed prompts and slash commands go to the real session. Native handoff / copy-context: ↗ or right-click.'
+               }</div>
              </div>`
-            : botChat
-              ? `<div class="term">
-               <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="term-label">bot · ${escapeHtml(
-                 binding.botAddress || binding.label || 'chat'
-               )}</span></div>
-               <pre class="screen" data-bot-address="${escapeAttr(
-                 binding.botAddress || ''
-               )}">Chat bot — no live terminal screen.
-Mail goes via orchestration send to bot:${escapeHtml(binding.botAddress || '')}.
-${escapeHtml(binding.taskTitle || '')}</pre>
-               <div class="pane-compose prompt-line">
-                 <span class="prompt-glyph" aria-hidden="true">❯</span>
-                 <input class="compose-input" placeholder="message the bot (orchestration send)" />
-                 <button type="button" class="btn send-btn" data-action="send">Send</button>
-               </div>
-               <div class="harness-hint">Chat bots have no term_ screen in OmniView; Send mails the bot. Open the bot tab in Orca for the full TUI.</div>
-             </div>`
-              : binding
-                ? `<div class="empty">
+            : binding
+              ? `<div class="empty">
                    <strong>Bound, waiting for a terminal</strong>
                    <span>${escapeHtml(identity || binding.label || binding.workspaceName || 'Surface')}</span>
                  </div>`
-                : `<div class="empty">
+              : `<div class="empty">
                <strong>Drop a surface here</strong>
                <span>Drag an agent, bot, or terminal from the rail. Use + to add panes one by one.</span>
              </div>`
@@ -1057,10 +1233,16 @@ ${escapeHtml(binding.taskTitle || '')}</pre>
 
 function renderStaleBody(pane, stale) {
   const candidates = Array.isArray(stale.candidates) ? stale.candidates : []
-  const headline =
-    stale.status === 'missing-terminal'
+  const binding = pane.binding
+  const headline = binding?.terminalId
+    ? stale.status === 'missing-terminal'
       ? 'Terminal closed'
       : 'Worktree / workspace closed'
+    : binding?.chatId
+      ? 'Chat closed'
+      : binding?.botAddress
+        ? 'Bot not in the roster'
+        : 'Surface gone'
   return `<div class="stale-body">
     <strong>${escapeHtml(headline)}</strong>
     <p>${escapeHtml(stale.reason || 'Binding kept in this session for reconnect.')}</p>
@@ -1157,7 +1339,7 @@ function wirePaneNode(node) {
       const result = await request('omni.rebindPane', { paneId, surfaceId })
       applySessionResult(result)
       remountGridDom()
-      await refreshScreens({ remount: false })
+      await refreshScreens()
     } catch (error) {
       state.error = formatError(error)
       updateStatus()
@@ -1186,6 +1368,7 @@ function wirePaneNode(node) {
     }
   })
   compose?.addEventListener('input', () => {
+    rememberUnsent(paneId, compose.value)
     // Typing while browsing history exits history mode and keeps the draft.
     if ((state.composeHistIdx[paneId] ?? -1) >= 0) {
       state.composeHistIdx[paneId] = -1
@@ -1214,6 +1397,13 @@ function pushComposeHistory(paneId, text) {
   state.composeHistory[paneId] = hist
   state.composeHistIdx[paneId] = -1
   state.composeDraft[paneId] = ''
+  saveLocal(COMPOSE_HISTORY_KEY, state.composeHistory)
+}
+
+function rememberUnsent(paneId, text) {
+  if (text) state.composeUnsent[paneId] = text
+  else delete state.composeUnsent[paneId]
+  saveLocal(COMPOSE_UNSENT_KEY, state.composeUnsent)
 }
 
 /** @returns {boolean} true when the key should be consumed */
@@ -1251,40 +1441,26 @@ function navigateComposeHistory(paneId, compose, direction) {
 
 async function sendFromCompose(paneId, compose) {
   const pane = state.layout?.panes.find((p) => p.id === paneId)
-  const terminalId = pane?.binding?.terminalId
-  const botAddress = pane?.binding?.botAddress
-  if (!terminalId && !botAddress) return
+  const binding = pane?.binding
+  const key = screenKey(binding)
+  if (!key) return
   const text = compose.value
   if (!text) return
   pushComposeHistory(paneId, text)
   compose.value = ''
+  rememberUnsent(paneId, '')
   try {
-    const result = await request('omni.send', {
-      terminalId: terminalId || undefined,
-      botAddress: botAddress || undefined,
-      hostId: pane?.binding?.hostId || undefined,
-      text,
-      enter: true
-    })
-    // Prefer the post-send screen from the worker (already coerced, no JSON envelopes).
-    if (terminalId && result?.screen?.text != null) {
-      state.screens[terminalId] = {
-        text: normalizeScreenText(result.screen),
-        source: result.screen.source || 'stream'
-      }
-      patchScreens()
-    } else if (botAddress && result?.accepted) {
-      const node = el.grid.querySelector(
-        `[data-pane-id="${cssEscape(paneId)}"] .screen[data-bot-address]`
-      )
-      if (node) {
-        node.textContent = `Sent to bot:${botAddress}\n\n${text}\n\n(chat bots have no live screen in OmniView — check the bot tab in Orca)`
-      }
-    }
-    // Soft refresh without remounting — keep caret in this input.
-    if (terminalId) setTimeout(() => refreshScreens({ remount: false }), 400)
+    await request('omni.send', { ...screenTarget(binding), text, enter: true })
+    state.error = null
+    // The worker pushes the new screen itself; this only asks sooner, without a remount.
+    setTimeout(() => refreshScreens({ priority: [key] }), isChatBinding(binding) ? 1200 : 350)
     compose.focus()
   } catch (error) {
+    // Nothing was sent: give the text back instead of losing it.
+    if (!compose.value) {
+      compose.value = text
+      rememberUnsent(paneId, text)
+    }
     state.error = formatError(error)
     updateStatus()
     compose.focus()
@@ -1294,27 +1470,59 @@ async function sendFromCompose(paneId, compose) {
 function patchScreens() {
   let activityChanged = false
   for (const pane of state.layout?.panes || []) {
-    const terminalId = pane.binding?.terminalId
-    if (!terminalId) continue
-    const node = el.grid.querySelector(
-      `.screen[data-terminal-id="${cssEscape(terminalId)}"]`
-    )
+    const key = screenKey(pane.binding)
+    if (!key) continue
+    const node = el.grid.querySelector(`.screen[data-screen-key="${cssEscape(key)}"]`)
     if (!node) continue
-    const entry = state.screens[terminalId]
-    const text = normalizeScreenText(entry)
-    const next = text || '… waiting for output'
-    const before = state.activity[terminalId]?.fingerprint
-    noteScreenActivity(terminalId, next)
-    if (state.activity[terminalId]?.fingerprint !== before) activityChanged = true
-    if (node.dataset.raw !== next) {
+    const entry = state.screens[key]
+    if (!entry) continue
+    const next = entry.text || '… waiting for output'
+    const before = state.activity[key]?.fingerprint
+    noteScreenActivity(key, next)
+    if (state.activity[key]?.fingerprint !== before) activityChanged = true
+    if (node.dataset.rev !== String(entry.rev)) {
       const stick = node.scrollTop + node.clientHeight >= node.scrollHeight - 24
       node.textContent = next
-      node.dataset.raw = next
-      node.title = entry?.source || 'stream'
+      node.dataset.rev = String(entry.rev)
+      node.title = entry.source || 'stream'
       if (stick) node.scrollTop = node.scrollHeight
     }
   }
   if (activityChanged) patchPaneChrome()
+}
+
+/** Take screens from a poll answer or a worker push; older revisions never overwrite newer ones. */
+function ingestScreens(screens) {
+  if (!screens || typeof screens !== 'object') return
+  let changed = false
+  for (const [key, value] of Object.entries(screens)) {
+    if (!value || typeof value !== 'object') continue
+    const current = state.screens[key]
+    const rev = Number(value.rev) || 0
+    if (current && current.rev === rev) continue
+    state.screens[key] = {
+      text: normalizeScreenText(value),
+      source: value.source || null,
+      state: value.state || null,
+      rev,
+      at: Date.now()
+    }
+    changed = true
+  }
+  if (!changed) return
+  trimScreenCache()
+  patchScreens()
+  patchPaneChrome()
+}
+
+function trimScreenCache() {
+  const keys = Object.keys(state.screens)
+  if (keys.length <= SCREEN_CACHE_MAX) return
+  const shown = new Set((state.layout?.panes || []).map((p) => screenKey(p.binding)).filter(Boolean))
+  const oldest = keys
+    .filter((key) => !shown.has(key))
+    .sort((a, b) => state.screens[a].at - state.screens[b].at)
+  for (const key of oldest.slice(0, keys.length - SCREEN_CACHE_MAX)) delete state.screens[key]
 }
 
 function patchPaneChrome() {
@@ -1348,9 +1556,14 @@ function patchPaneChrome() {
     const badge = node.querySelector('.pane-badge')
     if (badge && pane.binding) {
       const next = surfaceBadge(pane.binding)
-      badge.className = `pane-badge kind ${next.className}`
+      const inner = badgeInner(next)
+      badge.className = `pane-badge ${badgeClass(next)}`
       badge.title = next.title
-      badge.textContent = next.glyph
+      // Icons are markup; only touch the DOM when the badge really changed.
+      if (badge.dataset.sig !== inner) {
+        badge.innerHTML = inner
+        badge.dataset.sig = inner
+      }
     }
     const identity = node.querySelector('.pane-identity')
     const identityText = paneIdentityText(pane.binding)
@@ -1460,10 +1673,12 @@ function extractReadable(value, depth = 0) {
 
 function surfaceNeedsYou(binding) {
   if (!binding) return false
-  const byTerm = state.attention[`term:${binding.terminalId}`]
-  if (byTerm?.needsYou) return true
-  for (const value of Object.values(state.attention)) {
-    if (value?.terminalId === binding.terminalId && value.needsYou) return true
+  if (binding.terminalId) {
+    const byTerm = state.attention[`term:${binding.terminalId}`]
+    if (byTerm?.needsYou) return true
+    for (const value of Object.values(state.attention)) {
+      if (value?.terminalId === binding.terminalId && value.needsYou) return true
+    }
   }
   return binding.agentState === 'blocked' || binding.agentState === 'waiting'
 }
@@ -1491,9 +1706,15 @@ function paneRunStatus(pane) {
   if (surfaceNeedsYou(binding)) {
     return { key: 'you', label: 'needs you', title: 'Agent is waiting for input' }
   }
+  const key = screenKey(binding)
+  // A chat's own transcript says whether a turn is running; it is fresher than the fleet scan.
+  const chatState = isChatBinding(binding) ? state.screens[key]?.state : null
   const agentState = String(
-    attentionStateFor(binding) || binding.agentState || ''
+    chatState || attentionStateFor(binding) || binding.agentState || ''
   ).toLowerCase()
+  if (chatState === 'blocked' || chatState === 'waiting') {
+    return { key: 'you', label: 'needs you', title: 'The chat is waiting for your answer' }
+  }
   if (
     agentState === 'working' ||
     agentState === 'running' ||
@@ -1502,7 +1723,7 @@ function paneRunStatus(pane) {
   ) {
     return { key: 'run', label: 'running', title: `Agent ${agentState}` }
   }
-  const activity = binding.terminalId ? state.activity[binding.terminalId] : null
+  const activity = key && !isChatBinding(binding) ? state.activity[key] : null
   if (activity?.changedAt && Date.now() - activity.changedAt < 2500) {
     return { key: 'run', label: 'streaming', title: 'Terminal output changing' }
   }
@@ -1531,12 +1752,12 @@ function attentionStateFor(binding) {
   return null
 }
 
-function noteScreenActivity(terminalId, text) {
-  if (!terminalId) return
+function noteScreenActivity(key, text) {
+  if (!key) return
   const fingerprint = String(text || '').slice(-800)
-  const prev = state.activity[terminalId]
+  const prev = state.activity[key]
   if (!prev || prev.fingerprint !== fingerprint) {
-    state.activity[terminalId] = {
+    state.activity[key] = {
       fingerprint,
       changedAt: Date.now()
     }
@@ -1594,7 +1815,7 @@ function updatePane(paneId, patch, { remount = false, persist = 'debounce' } = {
 /** Instant clear — replace one pane DOM, persist in background, keep dirty until saved. */
 function clearPane(paneId) {
   if (!state.layout) return
-  const terminalId = state.layout.panes.find((p) => p.id === paneId)?.binding?.terminalId
+  rememberUnsent(paneId, '')
   state.layout = {
     ...state.layout,
     panes: state.layout.panes.map((pane) =>
@@ -1603,14 +1824,6 @@ function clearPane(paneId) {
     activePresetId: null
   }
   state.dirty = true
-  if (terminalId && state.screens[terminalId]) {
-    const nextScreens = { ...state.screens }
-    delete nextScreens[terminalId]
-    state.screens = nextScreens
-  }
-  if (terminalId && state.activity[terminalId]) {
-    delete state.activity[terminalId]
-  }
   const pane = state.layout.panes.find((p) => p.id === paneId)
   const node = el.grid.querySelector(`[data-pane-id="${cssEscape(paneId)}"]`)
   if (pane && node) {
@@ -1663,7 +1876,7 @@ async function applyGrid(cols, rows) {
     applySessionResult(result)
     state.dirty = false
     render(true)
-    await refreshScreens({ remount: false })
+    await refreshScreens()
   } catch (error) {
     state.error = formatError(error)
     updateStatus()
@@ -1717,10 +1930,11 @@ function layoutSignature(layout) {
       borderColor: p.borderColor,
       binding: p.binding
         ? {
-            terminalId: p.binding.terminalId,
+            key: screenKey(p.binding),
             workspaceId: p.binding.workspaceId,
             kind: p.binding.kind,
-            label: p.binding.label
+            label: p.binding.label,
+            stale: p.binding.stale?.status && p.binding.stale.status !== 'ok' ? p.binding.stale : null
           }
         : null
     }))
@@ -1729,8 +1943,8 @@ function layoutSignature(layout) {
 
 function isBindableSurface(item) {
   if (!item) return false
-  if (item.terminalId) return true
-  return item.kind === 'bot' && Boolean(item.botAddress || item.sessionId)
+  if (item.terminalId || item.chatId) return true
+  return item.kind === 'bot' && Boolean(item.botAddress)
 }
 
 function onCatalogDragStart(event) {
@@ -1835,8 +2049,9 @@ function bindSurfaceToPane(paneId, item) {
     paneId,
     {
       binding: {
-        workspaceId: item.workspaceId,
-        terminalId: item.terminalId,
+        workspaceId: item.workspaceId || '',
+        terminalId: item.terminalId || '',
+        chatId: item.chatId || null,
         kind: item.kind === 'workspace' ? 'terminal' : item.kind,
         label: item.label,
         projectName: item.projectName,
@@ -1850,6 +2065,7 @@ function bindSurfaceToPane(paneId, item) {
         sessionId: item.sessionId,
         taskTitle: item.taskTitle,
         botAddress: item.botAddress || null,
+        botOn: item.botOn || null,
         stale: null
       },
       // Empty nickname → title follows live binding.label; identity line keeps agent/workspace.
@@ -1863,7 +2079,7 @@ function bindSurfaceToPane(paneId, item) {
   const node = el.grid.querySelector(`[data-pane-id="${cssEscape(paneId)}"]`)
   node?.classList.add('just-bound')
   setTimeout(() => node?.classList.remove('just-bound'), 450)
-  void refreshScreens({ remount: false })
+  void refreshScreens({ priority: [screenKey(item)].filter(Boolean) })
 }
 
 function shufflePanes(sourceId, targetId) {
@@ -1942,10 +2158,14 @@ function showCtxMenu(x, y, paneId) {
   const pane = state.layout?.panes.find((p) => p.id === paneId)
   el.ctxMenu.dataset.paneId = paneId
   el.ctxMenu.innerHTML = `
-    <button type="button" data-ctx="focus">Focus terminal (keep OmniView)</button>
-    <button type="button" data-ctx="focus-open">Open workspace in Orca</button>
+    <button type="button" data-ctx="focus">${
+      isChatBinding(pane?.binding) ? 'Open chat in Orca' : 'Focus terminal (keep OmniView)'
+    }</button>
+    <button type="button" data-ctx="focus-open" ${
+      pane?.binding?.workspaceId ? '' : 'disabled'
+    }>Open workspace in Orca</button>
     <button type="button" data-ctx="copy-context" ${pane?.binding ? '' : 'disabled'}>Copy context</button>
-    <button type="button" data-ctx="copy-ids" ${pane?.binding ? '' : 'disabled'}>Copy terminal / workspace ids</button>
+    <button type="button" data-ctx="copy-ids" ${pane?.binding ? '' : 'disabled'}>Copy ids</button>
     <hr />
     <button type="button" data-ctx="color">Color selected…</button>
     <button type="button" data-ctx="clear" ${pane?.binding ? '' : 'disabled'}>Clear binding</button>
@@ -1998,7 +2218,15 @@ async function onCtxMenuClick(event) {
   }
   if (action === 'copy-ids' && pane?.binding) {
     await copyText(
-      `terminalId: ${pane.binding.terminalId}\nworkspaceId: ${pane.binding.workspaceId}`
+      [
+        pane.binding.terminalId ? `terminalId: ${pane.binding.terminalId}` : null,
+        pane.binding.chatId ? `chat: orca_session_id:${pane.binding.chatId}` : null,
+        pane.binding.botAddress ? `bot: ${pane.binding.botAddress}` : null,
+        pane.binding.workspaceId ? `workspaceId: ${pane.binding.workspaceId}` : null,
+        `host: ${pane.binding.hostLabel || pane.binding.hostId || 'local'}`
+      ]
+        .filter(Boolean)
+        .join('\n')
     )
     el.status.textContent = 'Ids copied'
     return
@@ -2033,11 +2261,15 @@ async function openInOrca(paneId, { openWorkspace = false } = {}) {
   try {
     // Soft focus keeps OmniView mounted; hard openWorkspace can hide the panel
     // for some harnesses (noticed with Copilot).
-    await request('omni.focus', {
-      terminalId: pane.binding.terminalId,
+    const result = await request('omni.focus', {
+      ...screenTarget(pane.binding),
       workspaceId: pane.binding.workspaceId,
       openWorkspace
     })
+    if (result && result.focused === false && result.reason) {
+      state.error = `Could not open it in Orca: ${result.reason}`
+      updateStatus()
+    }
   } catch (error) {
     state.error = formatError(error)
     updateStatus()
@@ -2057,28 +2289,43 @@ async function copyText(text) {
   ta.remove()
 }
 
+/**
+ * Screen polling only runs while the panel is actually drawn: a hidden or
+ * covered page gets no animation frames, so each tick waits for one.
+ */
 function startPolling() {
   stopPolling()
   const tick = async () => {
-    await refreshScreens({ remount: false })
-    pollTimer = setTimeout(tick, state.pollMs)
+    pollFrame = null
+    await refreshScreens()
+    pollTimer = setTimeout(() => {
+      pollFrame = requestAnimationFrame(tick)
+    }, state.pollMs)
   }
-  pollTimer = setTimeout(tick, 400)
+  pollTimer = setTimeout(() => {
+    pollFrame = requestAnimationFrame(tick)
+  }, 60)
 }
 
 function stopPolling() {
   clearTimeout(pollTimer)
+  if (pollFrame != null) cancelAnimationFrame(pollFrame)
   pollTimer = null
+  pollFrame = null
 }
 
 function startFleetSync() {
   stopFleetSync()
-  if (!state.liveFleet) return
-  const tick = async () => {
-    await refreshFleet(false)
-    fleetTimer = setTimeout(tick, Math.max(state.fleetMs || 5000, 2000))
+  if (!state.liveFleet || !state.fleetMs) return
+  const tick = () => {
+    fleetTimer = setTimeout(() => {
+      requestAnimationFrame(async () => {
+        await refreshFleet(false)
+        if (fleetTimer != null) tick()
+      })
+    }, Math.max(state.fleetMs, 5000))
   }
-  fleetTimer = setTimeout(tick, 2000)
+  tick()
 }
 
 function stopFleetSync() {
@@ -2086,21 +2333,32 @@ function stopFleetSync() {
   fleetTimer = null
 }
 
+/** Fold a fresh catalog into the board; rebuild panes only when a binding changed shape. */
+function applyFleetToGrid(before) {
+  syncBindingsFromCatalog()
+  if (!state.wiredGrid || layoutSignature(state.layout) !== before) remountGridDom()
+  else patchPaneChrome()
+}
+
 async function refreshFleet(manual) {
+  const button = document.getElementById('refresh')
   try {
-    if (manual) await flushPersist()
-    const result = await request('omni.refreshCatalog')
+    if (manual) {
+      await flushPersist()
+      if (button) button.disabled = true
+      el.status.textContent = 'Rescanning hosts, chats and bots…'
+    }
+    const before = layoutSignature(state.layout)
+    const result = await request('omni.refreshCatalog', { manual: Boolean(manual) }, 60000)
     state.catalog = result.catalog || []
     state.meta = result.meta || state.meta
     state.lastFleetAt = result.at || Date.now()
     if (!state.dirty) {
       applySessionResult(result)
       syncBindingsFromCatalog()
-      // Remount only when stale status flipped — avoid wiping a just-bound pane.
-      const before = layoutSignature(state.layout)
-      remountGridDom()
-      // If remount was for stale UI, signature still matches panes/bindings.
-      void before
+      // Stale flags and bindings are part of the signature; anything else is a chrome patch.
+      if (layoutSignature(state.layout) !== before) remountGridDom()
+      else patchPaneChrome()
     } else {
       syncBindingsFromCatalog()
       patchPaneChrome()
@@ -2112,39 +2370,51 @@ async function refreshFleet(manual) {
   } catch (error) {
     state.error = formatError(error)
     updateStatus()
+  } finally {
+    if (manual && button) button.disabled = false
   }
 }
 
-async function refreshScreens({ remount = false } = {}) {
-  const ids = (state.layout?.panes || []).map((p) => p.binding?.terminalId).filter(Boolean)
-  if (ids.length === 0) {
-    state.screens = {}
-    if (remount) remountGridDom()
-    else patchScreens()
-    return
+/**
+ * Ask the worker for screens newer than the ones already shown. The answer is
+ * immediate (cached text); slow reads arrive later as `omni.screens` pushes.
+ */
+async function refreshScreens({ force = false, priority = [] } = {}) {
+  const targets = []
+  const known = {}
+  const seen = new Set()
+  for (const pane of state.layout?.panes || []) {
+    const binding = pane.binding
+    const key = screenKey(binding)
+    if (!key || seen.has(key)) continue
+    if (binding.stale?.status && binding.stale.status !== 'ok') continue
+    seen.add(key)
+    targets.push(screenTarget(binding))
+    if (state.screens[key]) known[key] = state.screens[key].rev
   }
-  try {
-    const result = await request('omni.readScreens', { terminalIds: ids }, 20000)
-    const screens = result?.screens || result || {}
-    /** @type {Record<string, { text: string, source?: string }>} */
-    const normalized = {}
-    for (const [id, value] of Object.entries(screens)) {
-      if (value && typeof value === 'object' && 'text' in value) {
-        normalized[id] = {
-          text: normalizeScreenText(value),
-          source: value.source
-        }
-      } else {
-        normalized[id] = { text: normalizeScreenText({ text: value }), source: 'unknown' }
-      }
+  if (targets.length === 0 || screensInflight) return
+  // The pane being typed in, or selected, gets the fastest refresh.
+  const focusPane = document.activeElement?.closest?.('[data-pane-id]')?.getAttribute('data-pane-id')
+  const wanted = new Set(priority)
+  for (const pane of state.layout?.panes || []) {
+    if (pane.id === focusPane || (state.selectedPaneIds.size === 1 && state.selectedPaneIds.has(pane.id))) {
+      const key = screenKey(pane.binding)
+      if (key) wanted.add(key)
     }
-    state.screens = normalized
-    if (remount) remountGridDom()
-    else patchScreens()
-    updateStatus()
+  }
+  screensInflight = true
+  try {
+    const result = await request(
+      'omni.readScreens',
+      { targets, known, priority: [...wanted], force },
+      20000
+    )
+    ingestScreens(result?.screens)
   } catch (error) {
     state.error = formatError(error)
     updateStatus()
+  } finally {
+    screensInflight = false
   }
 }
 
@@ -2164,16 +2434,11 @@ function updateStatus() {
   ]
   if (state.selectedPaneIds.size > 1) parts.push(`${state.selectedPaneIds.size} selected`)
   if (needs > 0) parts.push(`${needs} need you`)
-  if (state.meta?.bots != null) parts.push(`${state.meta.bots} bots`)
-  if (state.meta?.remoteWorkspaces) parts.push(`${state.meta.remoteWorkspaces} remote`)
-  if (state.meta?.cliOk === false) parts.push('CLI offline')
+  if (state.meta?.cliOk === false) parts.push('orca CLI unavailable')
   if (state.error) parts.push(state.error)
-  else if (state.meta?.warnings?.length) parts.push(state.meta.warnings[0])
   el.status.textContent = parts.join(' · ')
-  el.status.classList.toggle(
-    'warn',
-    needs > 0 || Boolean(state.error) || state.meta?.cliOk === false || Boolean(state.meta?.warnings?.length)
-  )
+  el.status.title = (state.meta?.warnings || []).join('\n')
+  el.status.classList.toggle('warn', needs > 0 || Boolean(state.error) || state.meta?.cliOk === false)
 }
 
 function suggestSessionName() {
@@ -2184,8 +2449,21 @@ function syncBindingsFromCatalog() {
   if (!state.layout) return
   let changed = false
   const panes = state.layout.panes.map((pane) => {
-    if (!pane.binding?.terminalId) return pane
-    const match = state.catalog.find((c) => c.terminalId === pane.binding.terminalId)
+    const binding = pane.binding
+    if (!binding) return pane
+    const match = binding.terminalId
+      ? state.catalog.find((c) => c.terminalId === binding.terminalId)
+      : binding.chatId
+        ? state.catalog.find((c) => c.chatId === binding.chatId)
+        : binding.botAddress
+          ? state.catalog.find(
+              (c) =>
+                !c.terminalId &&
+                !c.chatId &&
+                c.botAddress === binding.botAddress &&
+                (c.botOn || null) === (binding.botOn || null)
+            )
+          : null
     if (!match) return pane
     const matchedKind = match.kind === 'workspace' ? pane.binding.kind : match.kind
     const nextKind =
@@ -2218,6 +2496,7 @@ function syncBindingsFromCatalog() {
       nextBinding.agent === pane.binding.agent &&
       nextBinding.agentState === pane.binding.agentState &&
       nextBinding.hostLabel === pane.binding.hostLabel &&
+      nextBinding.hostId === pane.binding.hostId &&
       nextBinding.kind === pane.binding.kind &&
       pane.binding.stale?.status === 'ok'
     ) {
