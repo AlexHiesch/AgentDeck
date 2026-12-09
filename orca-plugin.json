@@ -13,17 +13,6 @@
   "repository": "https://github.com/AlexHiesch/orca-omniview",
   "homepage": "https://github.com/AlexHiesch/orca-omniview",
   "license": "MIT",
-  "icon": "assets/icon.png",
-  "cover": {
-    "path": "assets/cover.png",
-    "alt": "OmniView mosaic of colored panes spanning agents, bots, and terminals across hosts"
-  },
-  "screenshots": [
-    {
-      "path": "assets/screenshot.png",
-      "alt": "OmniView command center with fleet rail and multi-pane mosaic"
-    }
-  ],
   "engines": {
     "orca": ">=1.4.291"
   },
