@@ -548,21 +548,39 @@ function cloneLayout(layout) {
 /** What a pane reads: a terminal, a chat, or a bot (its Home Chat). Matches the worker's key. */
 function screenKey(binding) {
   if (!binding) return null
-  // Named agent sessions use the transcript key (agent read), same as the worker.
-  if (binding.chatId) return `chat:${binding.chatId}`
-  if (binding.sessionId) return `chat:${binding.sessionId}`
-  if (binding.terminalId) return String(binding.terminalId)
-  if (binding.kind === 'bot' && binding.botAddress) {
-    return `bot:${binding.botOn || 'local'}:${binding.botAddress}`
+  // Prefer the enriched target so a late sessionId remounts the pane onto the transcript key.
+  const target = screenTarget(binding)
+  if (target.chatId) return `chat:${target.chatId}`
+  if (target.sessionId) return `chat:${target.sessionId}`
+  if (target.terminalId) return String(target.terminalId)
+  if (binding.kind === 'bot' && target.botAddress) {
+    return `bot:${target.botOn || 'local'}:${target.botAddress}`
   }
   return null
 }
 
 function screenTarget(binding) {
+  let sessionId = binding.sessionId || undefined
+  let chatId = binding.chatId || undefined
+  // Catalog may learn the session id after the pane was bound to a bare terminal.
+  if (!sessionId && !chatId && binding.terminalId) {
+    const row = state.catalog.find((c) => c.terminalId === binding.terminalId && c.sessionId)
+    if (row?.sessionId) sessionId = row.sessionId
+  }
+  if (!chatId && binding.kind === 'bot' && binding.botAddress) {
+    const row = state.catalog.find(
+      (c) =>
+        c.kind === 'bot' &&
+        c.botAddress === binding.botAddress &&
+        (c.botOn || null) === (binding.botOn || null) &&
+        c.chatId
+    )
+    if (row?.chatId) chatId = row.chatId
+  }
   return {
     terminalId: binding.terminalId || undefined,
-    chatId: binding.chatId || undefined,
-    sessionId: binding.sessionId || undefined,
+    chatId,
+    sessionId,
     botAddress: binding.botAddress || undefined,
     botOn: binding.botOn || undefined,
     hostId: binding.hostId || undefined
@@ -571,9 +589,10 @@ function screenTarget(binding) {
 
 /** A conversation rather than a terminal: chat agent, named terminal session, or bot. */
 function isChatBinding(binding) {
-  return Boolean(
-    binding && (binding.chatId || binding.sessionId || (binding.kind === 'bot' && binding.botAddress))
-  )
+  if (!binding) return false
+  if (binding.kind === 'bot' && binding.botAddress) return true
+  const target = screenTarget(binding)
+  return Boolean(target.chatId || target.sessionId)
 }
 
 function isRemoteSurface(item) {
@@ -2505,7 +2524,8 @@ function syncBindingsFromCatalog() {
       hostLabel: match.hostLabel,
       hostKind: match.hostKind,
       branch: match.branch,
-      sessionId: match.sessionId,
+      sessionId: match.sessionId || pane.binding.sessionId,
+      chatId: match.chatId || pane.binding.chatId,
       taskTitle: match.taskTitle,
       // Live match clears stale — keep title/color/binding otherwise.
       stale: { status: 'ok', reason: null, candidates: [] }
@@ -2517,6 +2537,8 @@ function syncBindingsFromCatalog() {
       nextBinding.hostLabel === pane.binding.hostLabel &&
       nextBinding.hostId === pane.binding.hostId &&
       nextBinding.kind === pane.binding.kind &&
+      nextBinding.sessionId === pane.binding.sessionId &&
+      nextBinding.chatId === pane.binding.chatId &&
       pane.binding.stale?.status === 'ok'
     ) {
       return pane

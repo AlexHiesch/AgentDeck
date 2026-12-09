@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "omniview",
   "name": "OmniView",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "Cross-worktree command center: mosaic up to 16 live agents, chats, bots, and terminals from this computer and paired Orca servers into saved OmniView sessions.",
   "author": {
     "name": "Alex Hiesch",
