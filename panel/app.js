@@ -568,10 +568,18 @@ function autoDensityFactor() {
 
 function applyTextZoom() {
   const zoom = (clampZoom(state.textZoom) / 100) * autoDensityFactor()
-  document.documentElement.style.setProperty('--omni-zoom', String(zoom))
+  const root = document.documentElement
+  root.style.setProperty('--omni-zoom', String(zoom))
+  // Keep spacing tokens in sync for any inline consumers / future chrome.
+  root.style.setProperty('--omni-gap', `calc(8px * ${zoom})`)
+  root.style.setProperty('--omni-pad', `calc(8px * ${zoom})`)
+  root.style.setProperty('--omni-pad-sm', `calc(5px * ${zoom})`)
+  root.style.setProperty('--omni-pad-xs', `calc(4px * ${zoom})`)
   document.body.classList.toggle('dense', (state.layout?.panes?.length || 0) >= 9)
   const reset = document.getElementById('zoom-reset')
-  if (reset) reset.title = `Text ${state.textZoom}% (auto density ×${autoDensityFactor().toFixed(2)})`
+  if (reset) {
+    reset.title = `Layout + text ${state.textZoom}% (density ×${autoDensityFactor().toFixed(2)})`
+  }
 }
 
 async function persistUiPrefs() {
