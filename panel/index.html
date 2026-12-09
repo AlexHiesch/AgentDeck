@@ -12,7 +12,7 @@
         <div class="brand">
           <span class="brand-mark">OmniView</span>
           <span class="brand-tag">#omniview</span>
-          <span id="plugin-version" class="brand-version" title="OmniView plugin v1.3.12">v1.3.12</span>
+          <span id="plugin-version" class="brand-version" title="OmniView plugin v1.4.0">v1.4.0</span>
         </div>
         <div class="toolbar">
           <div class="seg" title="Grow one pane at a time">
@@ -59,6 +59,7 @@
           <div class="rail-head">
             <h2>Fleet</h2>
             <div id="fleet-meta" class="fleet-meta">…</div>
+            <div id="fleet-routes" class="fleet-routes"></div>
             <input
               id="filter"
               class="field"
@@ -84,8 +85,8 @@
           <div id="grid" class="grid" aria-label="OmniView panes"></div>
           <p class="hint">
             Nickname the title freely — the muted line under it always shows
-            <em>agent · workspace</em> · Cl/Cx/… badges name the harness · ❯ sends into the live
-            session · ↗ / right-click for Orca handoff
+            <em>agent · workspace</em> · icons are Orca's own harness marks and bot pictures · ❯ sends
+            into the live session or chat · ↗ / right-click for Orca handoff
           </p>
         </section>
       </div>
@@ -109,6 +110,7 @@
       </div>
     </div>
 
+    <script src="./agent-icons.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>
