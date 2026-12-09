@@ -28,12 +28,15 @@ const state = {
   busy: false,
   error: null,
   drag: null,
+  /** True when local layout edits are ahead of storage. */
+  dirty: false,
   wiredGrid: false
 }
 
 let pollTimer = null
 let fleetTimer = null
 let persistTimer = null
+let persistChain = Promise.resolve()
 let unsubs = []
 
 const el = {
@@ -77,8 +80,17 @@ async function boot() {
         state.catalog = payload.catalog || []
         state.meta = payload.meta || state.meta
         state.lastFleetAt = payload.at || Date.now()
-        if (payload.layout) state.layout = payload.layout
-        if (payload.store) state.store = payload.store
+        // Never let a fleet broadcast clobber an unsaved bind / layout edit.
+        if (!state.dirty) {
+          if (payload.layout) state.layout = payload.layout
+          if (payload.store) state.store = payload.store
+        } else if (payload.store) {
+          // Keep session chip metadata fresh, but not the active board.
+          state.store = {
+            ...payload.store,
+            activeSessionId: state.store?.activeSessionId || payload.store.activeSessionId
+          }
+        }
         syncBindingsFromCatalog()
         renderSessions()
         renderRail()
@@ -120,8 +132,10 @@ function wireChrome() {
 
   document.getElementById('add-pane')?.addEventListener('click', async () => {
     try {
+      await flushPersist()
       const result = await request('omni.addPane')
       applySessionResult(result)
+      state.dirty = false
       render(true)
       await refreshScreens({ remount: false })
     } catch (error) {
@@ -135,8 +149,10 @@ function wireChrome() {
       [...state.selectedPaneIds][0] ||
       state.layout?.panes[state.layout.panes.length - 1]?.id
     try {
+      await flushPersist()
       const result = await request('omni.removePane', { id })
       applySessionResult(result)
+      state.dirty = false
       state.selectedPaneIds.delete(id)
       render(true)
       await refreshScreens({ remount: false })
@@ -166,8 +182,11 @@ function wireChrome() {
     const name = window.prompt('New session name', suggestSessionName())
     if (name == null) return
     try {
+      await flushPersist()
       const result = await request('omni.createSession', { name: name.trim() || undefined })
       applySessionResult(result)
+      state.dirty = false
+      state.selectedPaneIds.clear()
       render(true)
       await refreshScreens({ remount: false })
     } catch (error) {
@@ -178,10 +197,12 @@ function wireChrome() {
 
   document.getElementById('session-dup')?.addEventListener('click', async () => {
     try {
+      await flushPersist()
       const result = await request('omni.duplicateSession', {
         id: state.store?.activeSessionId || state.layout?.activeSessionId
       })
       applySessionResult(result)
+      state.dirty = false
       render(true)
       await refreshScreens({ remount: false })
     } catch (error) {
@@ -197,11 +218,13 @@ function wireChrome() {
     const name = window.prompt('Rename session', current)
     if (!name) return
     try {
+      await flushPersist()
       const result = await request('omni.renameSession', {
         id: state.store?.activeSessionId,
         name
       })
       applySessionResult(result)
+      state.dirty = false
       renderSessions()
       updateStatus()
     } catch (error) {
@@ -217,8 +240,10 @@ function wireChrome() {
       return
     }
     try {
+      await flushPersist()
       const result = await request('omni.deleteSession', { id })
       applySessionResult(result)
+      state.dirty = false
       state.selectedPaneIds.clear()
       render(true)
       await refreshScreens({ remount: false })
@@ -325,11 +350,12 @@ function renderSessions() {
   }
   el.sessionTabs.innerHTML = sessions
     .map((s) => {
+      const bound = s.hasBindings ? '' : ' · empty'
       const stale = s.staleCount ? ` · ${s.staleCount} stale` : ''
       return `<button type="button" class="session-tab ${
         s.id === active ? 'active' : ''
-      }" data-session-id="${escapeAttr(s.id)}" title="${escapeAttr(
-        `${s.name} · ${s.paneCount || s.panes?.length || 0} panes${stale}`
+      } ${s.hasBindings ? '' : 'empty'}" data-session-id="${escapeAttr(s.id)}" title="${escapeAttr(
+        `${s.name} · ${s.paneCount || s.panes?.length || 0} panes${bound}${stale}`
       )}">${escapeHtml(s.name)}${
         s.staleCount ? `<span class="stale-dot" title="${s.staleCount} stale panes"></span>` : ''
       }</button>`
@@ -339,9 +365,19 @@ function renderSessions() {
     button.addEventListener('click', async () => {
       const id = button.getAttribute('data-session-id')
       if (!id || id === active) return
+      const target = sessions.find((s) => s.id === id)
+      const boundHere = (state.layout?.panes || []).some((p) => p.binding)
+      if (boundHere && target && target.hasBindings === false) {
+        const ok = window.confirm(
+          `"${target.name}" is a separate empty board. Bindings in your current session stay put. Switch anyway?`
+        )
+        if (!ok) return
+      }
       try {
+        await flushPersist()
         const result = await request('omni.switchSession', { id })
         applySessionResult(result)
+        state.dirty = false
         state.selectedPaneIds.clear()
         render(true)
         await refreshScreens({ remount: false })
@@ -657,7 +693,7 @@ function wirePaneNode(node) {
   node.querySelectorAll('[data-action="clear"]').forEach((button) => {
     button.addEventListener('click', (event) => {
       event.stopPropagation()
-      updatePane(paneId, { binding: null, title: '' }, { remount: true })
+      updatePane(paneId, { binding: null, title: '' }, { remount: true, persist: 'flush' })
     })
   })
 
@@ -898,19 +934,21 @@ function togglePaneSelected(paneId) {
   patchPaneChrome()
 }
 
-function updatePane(paneId, patch, { remount = false } = {}) {
+function updatePane(paneId, patch, { remount = false, persist = 'debounce' } = {}) {
   if (!state.layout) return
   state.layout = {
     ...state.layout,
     panes: state.layout.panes.map((pane) => (pane.id === paneId ? { ...pane, ...patch } : pane)),
     activePresetId: null
   }
+  state.dirty = true
   if (remount || ('binding' in patch && (patch.binding === null || patch.binding))) {
     remountGridDom()
   } else {
     patchPaneChrome()
   }
-  schedulePersist()
+  if (persist === 'flush') void flushPersist()
+  else schedulePersist()
 }
 
 function colorPanes(paneIds, color) {
@@ -923,6 +961,7 @@ function colorPanes(paneIds, color) {
     ),
     activePresetId: null
   }
+  state.dirty = true
   // Always sync border CSS var + dedicated swatch icons for every colored pane.
   patchPaneChrome()
   schedulePersist()
@@ -941,8 +980,11 @@ function selectionColorAnchor(paneIds) {
 
 async function applyGrid(cols, rows) {
   try {
+    // Flush first so reshape uses the board you just bound — never a stale empty store.
+    await flushPersist()
     const result = await request('omni.applyGrid', { cols, rows })
     applySessionResult(result)
+    state.dirty = false
     render(true)
     await refreshScreens({ remount: false })
   } catch (error) {
@@ -953,16 +995,59 @@ async function applyGrid(cols, rows) {
 
 function schedulePersist() {
   clearTimeout(persistTimer)
-  persistTimer = setTimeout(async () => {
+  persistTimer = setTimeout(() => {
+    void flushPersist()
+  }, 200)
+}
+
+async function flushPersist() {
+  clearTimeout(persistTimer)
+  persistTimer = null
+  if (!state.layout || !state.dirty) return
+  const snapshot = {
+    mode: state.layout.mode,
+    cols: state.layout.cols,
+    rows: state.layout.rows,
+    panes: state.layout.panes
+  }
+  const run = persistChain.then(async () => {
     try {
-      const result = await request('omni.setLayout', { layout: state.layout })
-      applySessionResult(result)
+      const result = await request('omni.setLayout', { layout: snapshot })
+      // Only apply server echo if we haven't edited again meanwhile.
+      if (!state.dirty || layoutSignature(state.layout) === layoutSignature(snapshot)) {
+        applySessionResult(result)
+        state.dirty = false
+      }
       renderSessions()
     } catch (error) {
       state.error = formatError(error)
       updateStatus()
     }
-  }, 250)
+  })
+  persistChain = run.catch(() => {})
+  await run
+}
+
+function layoutSignature(layout) {
+  if (!layout) return ''
+  return JSON.stringify({
+    mode: layout.mode,
+    cols: layout.cols,
+    rows: layout.rows,
+    panes: (layout.panes || []).map((p) => ({
+      id: p.id,
+      title: p.title,
+      borderColor: p.borderColor,
+      binding: p.binding
+        ? {
+            terminalId: p.binding.terminalId,
+            workspaceId: p.binding.workspaceId,
+            kind: p.binding.kind,
+            label: p.binding.label
+          }
+        : null
+    }))
+  })
 }
 
 function onCatalogDragStart(event) {
@@ -975,8 +1060,9 @@ function onCatalogDragStart(event) {
   state.drag = { type: 'catalog', item }
   event.currentTarget.classList.add('dragging')
   event.dataTransfer.effectAllowed = 'copy'
+  // dataTransfer is the source of truth — dragend can clear state.drag before drop.
   event.dataTransfer.setData('text/omni-surface', id)
-  event.dataTransfer.setData('text/plain', item.label)
+  event.dataTransfer.setData('text/plain', item.label || id)
 }
 
 function onPaneReorderDragStart(event) {
@@ -984,38 +1070,66 @@ function onPaneReorderDragStart(event) {
   state.drag = { type: 'pane', paneId }
   event.dataTransfer.effectAllowed = 'move'
   event.dataTransfer.setData('text/omni-pane', paneId)
+  event.dataTransfer.setData('text/plain', paneId)
 }
 
 function onDragEnd(event) {
   event.currentTarget.classList.remove('dragging')
-  state.drag = null
+  // Delay clear so drop (which can race after dragend in iframes) still sees state.drag.
+  const ending = state.drag
+  setTimeout(() => {
+    if (state.drag === ending) state.drag = null
+  }, 0)
   el.grid.querySelectorAll('.pane.drop-target').forEach((n) => n.classList.remove('drop-target'))
 }
 
 function onPaneDragOver(event) {
-  if (!state.drag) return
+  const types = [...(event.dataTransfer?.types || [])]
+  const canDrop =
+    Boolean(state.drag) ||
+    types.includes('text/omni-surface') ||
+    types.includes('text/omni-pane') ||
+    types.includes('text/plain')
+  if (!canDrop) return
   event.preventDefault()
   event.currentTarget.classList.add('drop-target')
-  event.dataTransfer.dropEffect = state.drag.type === 'pane' ? 'move' : 'copy'
+  event.dataTransfer.dropEffect =
+    state.drag?.type === 'pane' || types.includes('text/omni-pane') ? 'move' : 'copy'
 }
 
 function onPaneDragLeave(event) {
+  if (event.currentTarget.contains(event.relatedTarget)) return
   event.currentTarget.classList.remove('drop-target')
 }
 
 function onPaneDrop(event) {
   event.preventDefault()
+  event.stopPropagation()
   event.currentTarget.classList.remove('drop-target')
   const targetId = event.currentTarget.getAttribute('data-pane-id')
   if (!targetId || !state.layout) return
 
-  if (state.drag?.type === 'catalog' && state.drag.item) {
-    bindSurfaceToPane(targetId, state.drag.item)
-    return
+  const surfaceId =
+    event.dataTransfer.getData('text/omni-surface') ||
+    (state.drag?.type === 'catalog' ? state.drag.item?.id : '') ||
+    ''
+  if (surfaceId) {
+    const item =
+      state.catalog.find((c) => c.id === surfaceId) ||
+      (state.drag?.type === 'catalog' ? state.drag.item : null)
+    if (item?.terminalId) {
+      bindSurfaceToPane(targetId, item)
+      state.drag = null
+      return
+    }
   }
 
-  const sourceId = state.drag?.paneId || event.dataTransfer.getData('text/omni-pane') || null
+  const sourceId =
+    event.dataTransfer.getData('text/omni-pane') ||
+    (state.drag?.type === 'pane' ? state.drag.paneId : '') ||
+    ''
   if (sourceId && sourceId !== targetId) shufflePanes(sourceId, targetId)
+  state.drag = null
 }
 
 function onCatalogDoubleClick(event) {
@@ -1051,14 +1165,20 @@ function bindSurfaceToPane(paneId, item) {
         agentState: item.agentState,
         branch: item.branch,
         sessionId: item.sessionId,
-        taskTitle: item.taskTitle
+        taskTitle: item.taskTitle,
+        botAddress: item.botAddress || null,
+        stale: null
       },
       title: item.label
     },
-    { remount: true }
+    { remount: true, persist: 'flush' }
   )
   state.selectedPaneIds = new Set([paneId])
   state.anchorPaneId = paneId
+  // Visual confirmation the drop landed.
+  const node = el.grid.querySelector(`[data-pane-id="${cssEscape(paneId)}"]`)
+  node?.classList.add('just-bound')
+  setTimeout(() => node?.classList.remove('just-bound'), 450)
   void refreshScreens({ remount: false })
 }
 
@@ -1069,8 +1189,9 @@ function shufflePanes(sourceId, targetId) {
   if (si < 0 || ti < 0) return
   ;[panes[si], panes[ti]] = [panes[ti], panes[si]]
   state.layout = { ...state.layout, panes, activePresetId: null }
+  state.dirty = true
   remountGridDom()
-  schedulePersist()
+  void flushPersist()
 }
 
 function showColorPop(paneIds, anchor) {
@@ -1206,7 +1327,7 @@ async function onCtxMenuClick(event) {
     return
   }
   if (action === 'clear') {
-    updatePane(paneId, { binding: null, title: '' }, { remount: true })
+    updatePane(paneId, { binding: null, title: '' }, { remount: true, persist: 'flush' })
     return
   }
   if (action === 'remove') {
@@ -1283,16 +1404,25 @@ function stopFleetSync() {
 
 async function refreshFleet(manual) {
   try {
+    if (manual) await flushPersist()
     const result = await request('omni.refreshCatalog')
     state.catalog = result.catalog || []
     state.meta = result.meta || state.meta
     state.lastFleetAt = result.at || Date.now()
-    applySessionResult(result)
-    syncBindingsFromCatalog()
+    if (!state.dirty) {
+      applySessionResult(result)
+      syncBindingsFromCatalog()
+      // Remount only when stale status flipped — avoid wiping a just-bound pane.
+      const before = layoutSignature(state.layout)
+      remountGridDom()
+      // If remount was for stale UI, signature still matches panes/bindings.
+      void before
+    } else {
+      syncBindingsFromCatalog()
+      patchPaneChrome()
+    }
     renderSessions()
     renderRail()
-    // Stale status may change after fleet refresh — remount if any pane is stale/ok flipped.
-    remountGridDom()
     if (manual) state.error = null
     updateStatus()
   } catch (error) {
@@ -1366,25 +1496,34 @@ function syncBindingsFromCatalog() {
     if (!pane.binding?.terminalId) return pane
     const match = state.catalog.find((c) => c.terminalId === pane.binding.terminalId)
     if (!match) return pane
-    changed = true
-    return {
-      ...pane,
-      binding: {
-        ...pane.binding,
-        label: match.label || pane.binding.label,
-        agent: match.agent,
-        agentState: match.agentState,
-        projectName: match.projectName,
-        workspaceName: match.workspaceName,
-        hostId: match.hostId,
-        hostLabel: match.hostLabel,
-        hostKind: match.hostKind,
-        branch: match.branch,
-        sessionId: match.sessionId,
-        taskTitle: match.taskTitle,
-        kind: match.kind === 'workspace' ? pane.binding.kind : match.kind
-      }
+    const nextBinding = {
+      ...pane.binding,
+      label: match.label || pane.binding.label,
+      agent: match.agent,
+      agentState: match.agentState,
+      projectName: match.projectName,
+      workspaceName: match.workspaceName,
+      hostId: match.hostId,
+      hostLabel: match.hostLabel,
+      hostKind: match.hostKind,
+      branch: match.branch,
+      sessionId: match.sessionId,
+      taskTitle: match.taskTitle,
+      kind: match.kind === 'workspace' ? pane.binding.kind : match.kind,
+      // Live match clears stale — keep title/color/binding otherwise.
+      stale: { status: 'ok', reason: null, candidates: [] }
     }
+    if (
+      nextBinding.label === pane.binding.label &&
+      nextBinding.agent === pane.binding.agent &&
+      nextBinding.agentState === pane.binding.agentState &&
+      nextBinding.hostLabel === pane.binding.hostLabel &&
+      pane.binding.stale?.status === 'ok'
+    ) {
+      return pane
+    }
+    changed = true
+    return { ...pane, binding: nextBinding }
   })
   if (changed) state.layout = { ...state.layout, panes }
 }
