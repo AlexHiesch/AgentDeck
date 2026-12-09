@@ -1,0 +1,123 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "omniview",
+  "name": "OmniView",
+  "version": "1.3.4",
+  "description": "Cross-worktree command center: mosaic up to 16 live agents, bots, and terminals from local and remote hosts into saved OmniView sessions.",
+  "author": {
+    "name": "Alex Hiesch",
+    "url": "https://github.com/AlexHiesch"
+  },
+  "repository": "https://github.com/AlexHiesch/orca-omniview",
+  "homepage": "https://github.com/AlexHiesch/orca-omniview",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "OmniView mosaic of colored panes spanning agents, bots, and terminals across hosts"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot.png",
+      "alt": "OmniView command center with fleet rail and multi-pane mosaic"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "pluginApi": 1,
+  "main": "worker/main.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "command-center",
+        "title": "OmniView",
+        "icon": {
+          "path": "M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "panel/index.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "commands": [
+      {
+        "id": "omni.refresh",
+        "title": "OmniView: Refresh fleet"
+      }
+    ],
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "workspace.changed" }
+    ],
+    "statusBarItems": [
+      {
+        "id": "omni-attention",
+        "text": "OmniView",
+        "icon": "globe",
+        "tone": "neutral",
+        "tooltip": "Open OmniView from the right sidebar",
+        "command": "omni.refresh"
+      }
+    ],
+    "settings": [
+      {
+        "key": "pollMs",
+        "title": "Screen refresh interval (ms)",
+        "description": "How often OmniView re-reads bound terminal screens. Lower is livelier; higher is gentler on the host.",
+        "type": "integer",
+        "default": 1500,
+        "minimum": 500,
+        "maximum": 10000
+      },
+      {
+        "key": "preferScreenCli",
+        "title": "Prefer orca CLI --screen frames",
+        "description": "When available, use `orca terminal read --screen` for denser pane frames; otherwise fall back to host terminal.read.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "maxCatalogTerminals",
+        "title": "Max terminals scanned per workspace",
+        "description": "Caps how many terminals OmniView lists from each workspace when building the catalog.",
+        "type": "integer",
+        "default": 50,
+        "minimum": 1,
+        "maximum": 50
+      },
+      {
+        "key": "liveFleet",
+        "title": "Live fleet sync",
+        "description": "Periodically refresh the catalog across local and remote hosts while OmniView is open.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "fleetMs",
+        "title": "Fleet sync interval (ms)",
+        "description": "How often the worker rescans workspaces/agents/bots when Live fleet sync is on.",
+        "type": "integer",
+        "default": 5000,
+        "minimum": 2000,
+        "maximum": 60000
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "terminal:read" },
+    { "kind": "terminal:send" },
+    { "kind": "agent:read" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ]
+}
