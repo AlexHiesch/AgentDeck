@@ -6,7 +6,8 @@ import { spawn } from 'node:child_process'
 
 const LAYOUT_KEY = 'omni.layout'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.3.5'
+const PLUGIN_VERSION = '1.3.6'
+const UI_KEY = 'omni.ui'
 const BORDER_PALETTE = [
   '#3d9cf0',
   '#2ec4b6',
@@ -61,8 +62,9 @@ export default function activate(orca) {
       receivedAt: payload.receivedAt ?? Date.now()
     })
     await pushAttentionStatus(orca)
-    // Live fleet nudge — agent churn often means new/changed surfaces.
-    void broadcastCatalog(orca)
+    // Debounce fleet rebuild — killing a session must not stampede catalog I/O
+    // or race-save an old store over a user's Clear pane.
+    scheduleBroadcastCatalog(orca)
     if (needsYou) {
       try {
         await orca.host.call('notifications.show', {
@@ -89,13 +91,15 @@ export default function activate(orca) {
 
   orca.panels.handle('omni.getState', async () => {
     ensureFleetLoop(orca)
-    const store = await loadStore(orca)
     const { catalog, meta } = await buildCatalog(orca)
-    reconcileStore(store, catalog)
-    await saveStore(orca, store)
+    // Load store AFTER catalog so concurrent clears aren't overwritten.
+    const store = await loadStore(orca)
+    const changed = reconcileStore(store, catalog)
+    if (changed) await saveStore(orca, store)
     const attention = serializeAttention()
     const pollMs = await readPollMs(orca)
     const fleetMs = await readFleetMs(orca)
+    const ui = await loadUi(orca)
     return {
       layout: activeLayoutView(store),
       store: publicStore(store),
@@ -106,13 +110,14 @@ export default function activate(orca) {
       fleetMs,
       borderPalette: BORDER_PALETTE,
       maxPanes: MAX_PANES,
-      version: PLUGIN_VERSION
+      version: PLUGIN_VERSION,
+      ui
     }
   })
 
   orca.panels.handle('omni.refreshCatalog', async () => {
-    const store = await loadStore(orca)
     const { catalog, meta } = await buildCatalog(orca)
+    const store = await loadStore(orca)
     const changed = reconcileStore(store, catalog)
     if (changed) await saveStore(orca, store)
     return {
@@ -122,6 +127,16 @@ export default function activate(orca) {
       store: publicStore(store),
       at: Date.now()
     }
+  })
+
+  orca.panels.handle('omni.setUi', async (input) => {
+    const current = await loadUi(orca)
+    const next = {
+      ...current,
+      textZoom: clampInt(input?.textZoom, 70, 150, current.textZoom || 100)
+    }
+    await orca.host.call('storage.set', { key: UI_KEY, value: next })
+    return { ui: next }
   })
 
   orca.panels.handle('omni.setLayout', async (input) => {
@@ -154,9 +169,10 @@ export default function activate(orca) {
     return { store: publicStore(store), layout: activeLayoutView(store) }
   })
 
+  // Session ops are storage-only (no fleet rebuild) so New/Rename/Switch stay snappy.
   orca.panels.handle('omni.createSession', async (input) => {
     const store = await loadStore(orca)
-    const name = String(input?.name || '').trim() || `Session ${store.sessions.length + 1}`
+    const name = String(input?.name || '').trim() || uniqueSessionName(store, 'Session')
     const blank = normalizeSession(
       {
         mode: 'flexible',
@@ -179,16 +195,20 @@ export default function activate(orca) {
       throw Object.assign(new Error('Session not found'), { code: 'invalid_params' })
     }
     store.activeSessionId = id
-    const { catalog } = await buildCatalog(orca)
-    reconcileStore(store, catalog)
     await saveStore(orca, store)
+    // Stale/reconcile runs on the next fleet tick — don't block the switch on catalog I/O.
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
   orca.panels.handle('omni.renameSession', async (input) => {
     const store = await loadStore(orca)
-    const session = store.sessions.find((s) => s.id === input?.id) || getActiveSession(store)
-    session.name = String(input?.name || '').trim() || session.name
+    const id = String(input?.id || store.activeSessionId || '')
+    const session = store.sessions.find((s) => s.id === id) || getActiveSession(store)
+    const name = String(input?.name || '').trim()
+    if (!name) {
+      throw Object.assign(new Error('Name required'), { code: 'invalid_params' })
+    }
+    session.name = name
     session.updatedAt = Date.now()
     await saveStore(orca, store)
     return { layout: activeLayoutView(store), store: publicStore(store) }
@@ -196,15 +216,16 @@ export default function activate(orca) {
 
   orca.panels.handle('omni.duplicateSession', async (input) => {
     const store = await loadStore(orca)
-    const source =
-      store.sessions.find((s) => s.id === input?.id) || getActiveSession(store)
+    const id = String(input?.id || store.activeSessionId || '')
+    const source = store.sessions.find((s) => s.id === id) || getActiveSession(store)
+    const copyName = uniqueSessionName(store, `${source.name} copy`)
     const copy = normalizeSession(
       {
         ...structuredClone(source),
         id: undefined,
-        name: `${source.name} copy`
+        name: copyName
       },
-      `${source.name} copy`
+      copyName
     )
     store.sessions.push(copy)
     store.activeSessionId = copy.id
@@ -217,6 +238,9 @@ export default function activate(orca) {
     const id = String(input?.id || store.activeSessionId)
     if (store.sessions.length <= 1) {
       throw Object.assign(new Error('Keep at least one session'), { code: 'invalid_params' })
+    }
+    if (!store.sessions.some((s) => s.id === id)) {
+      throw Object.assign(new Error('Session not found'), { code: 'invalid_params' })
     }
     store.sessions = store.sessions.filter((s) => s.id !== id)
     if (store.activeSessionId === id) {
@@ -446,7 +470,7 @@ function ensureFleetLoop(orca) {
       try {
         const ms = await readFleetMs(orca)
         if (ms <= 0) return
-        await broadcastCatalog(orca)
+        scheduleBroadcastCatalog(orca)
       } catch {
         /* ignore */
       }
@@ -454,9 +478,20 @@ function ensureFleetLoop(orca) {
   }, 4000)
 }
 
+let catalogBroadcastTimer = null
+
+function scheduleBroadcastCatalog(orca) {
+  clearTimeout(catalogBroadcastTimer)
+  catalogBroadcastTimer = setTimeout(() => {
+    void broadcastCatalog(orca).catch(() => {})
+  }, 450)
+}
+
 async function broadcastCatalog(orca) {
-  const store = await loadStore(orca)
+  // Catalog I/O is slow. Always re-load the store afterward so a Clear pane
+  // that landed mid-scan is not clobbered by reconcile+save of a stale copy.
   const { catalog, meta } = await buildCatalog(orca)
+  const store = await loadStore(orca)
   const changed = reconcileStore(store, catalog)
   if (changed) await saveStore(orca, store)
   orca.panels.post('omni.catalog', {
@@ -466,6 +501,19 @@ async function broadcastCatalog(orca) {
     store: publicStore(store),
     at: Date.now()
   })
+}
+
+async function loadUi(orca) {
+  try {
+    const stored = await orca.host.call('storage.get', { key: UI_KEY })
+    const value = stored?.value
+    if (!value || typeof value !== 'object') return { textZoom: 100 }
+    return {
+      textZoom: clampInt(value.textZoom, 70, 150, 100)
+    }
+  } catch {
+    return { textZoom: 100 }
+  }
 }
 
 async function pushAttentionStatus(orca) {
@@ -559,6 +607,17 @@ function getActiveSession(store) {
     store.sessions[0] ||
     normalizeSession({ panes: [makeEmptyPane(0)] }, 'Main')
   )
+}
+
+function uniqueSessionName(store, base) {
+  const root = String(base || 'Session').trim() || 'Session'
+  const taken = new Set(store.sessions.map((s) => s.name))
+  if (!taken.has(root)) return root
+  for (let i = 2; i < 1000; i += 1) {
+    const candidate = `${root} ${i}`
+    if (!taken.has(candidate)) return candidate
+  }
+  return `${root} ${Date.now().toString(36)}`
 }
 
 function activeLayoutView(store) {
