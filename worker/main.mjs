@@ -11,7 +11,7 @@ import { join } from 'node:path'
 const LAYOUT_KEY = 'omni.layout'
 const CATALOG_CACHE_KEY = 'omni.catalogCache'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.4.0'
+const PLUGIN_VERSION = '1.4.1'
 
 // Fleet scan pacing. The host tier is in-process RPC; the CLI tier spawns processes.
 const HOST_TIER_MIN_MS = 2500
