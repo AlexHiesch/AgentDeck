@@ -711,12 +711,12 @@ function renderRail() {
     const hints = []
     if (remoteEmpty) {
       hints.push(
-        'No remote surfaces in the catalog yet. Paired Remote Orca Server rows need Orca host API 1.11+; OmniView also tries <code>orca worktree ps</code> / <code>orca bot list</code>. SSH remotes show when Orca lists them. Try Refresh fleet, or clear the Remote filter.'
+        'No remote surfaces yet. OmniView scans each host from <code>orca host list</code> with <code>worktree ps</code> / <code>agent list</code> (paired servers need their own route — not <code>--environment local</code>). Try Refresh fleet, or clear the Remote filter.'
       )
     }
     if (botEmpty) {
       hints.push(
-        'No bots found. OmniView reads <code>orca bot list</code> and bot workers. Confirm the Orca CLI works in a terminal: <code>orca bot list --json</code>, then Refresh fleet.'
+        'No bindable bots yet. OmniView needs a <code>terminalId</code> from <code>orca bot list</code> / <code>bot work list</code> (or the bot home terminal). Bots with no open worker/session won’t appear for drag. Check <code>orca bot list --json</code>, then Refresh fleet.'
       )
     }
     if (!hints.length) hints.push('No surfaces match. Refresh fleet or clear filters.')
