@@ -724,7 +724,7 @@ function renderRail() {
     }
     if (botEmpty) {
       hints.push(
-        'No bindable bots yet. OmniView needs a <code>terminalId</code> from <code>orca bot list</code> / <code>bot work list</code> (or the bot home terminal). Bots with no open worker/session won’t appear for drag. Check <code>orca bot list --json</code>, then Refresh fleet.'
+        'No bots in the fleet yet. OmniView reads <code>orca bot list</code>, <code>orchestration worker-list</code>, and bot workers. If the fleet meta shows CLI errors, the plugin worker cannot see the <code>orca</code> binary — restart Orca after install, then Refresh fleet.'
       )
     }
     if (!hints.length) hints.push('No surfaces match. Refresh fleet or clear filters.')
@@ -758,18 +758,19 @@ function renderSurfaceCard(item) {
     .filter(Boolean)
     .filter((part, i, arr) => arr.indexOf(part) === i)
     .join(' · ')
-  const bindable = Boolean(item.terminalId)
+  const bindable = Boolean(item.terminalId) || (item.kind === 'bot' && Boolean(item.botAddress || item.sessionId))
   if (!bindable) return ''
   const badge = surfaceBadge(item)
+  const modeHint = !item.terminalId && item.kind === 'bot' ? ' · chat bot' : ''
   return `<button class="surface" draggable="true" data-id="${escapeAttr(item.id)}" type="button" title="${escapeAttr(
-    `${item.label} · ${badge.title}`
+    `${item.label} · ${badge.title}${modeHint}`
   )}">
     <span class="kind ${escapeAttr(badge.className)}" title="${escapeAttr(badge.title)}">${escapeHtml(
       badge.glyph
     )}</span>
     <span class="surface-meta">
       <span class="surface-label">${escapeHtml(item.label)}</span>
-      <span class="surface-sub">${escapeHtml(sub)}</span>
+      <span class="surface-sub">${escapeHtml(sub || (item.kind === 'bot' ? 'bot chat' : ''))}</span>
     </span>
     ${
       needs
@@ -951,6 +952,7 @@ function renderPaneShell(pane) {
   const harness = binding?.agent || ''
   const host = binding?.hostLabel || binding?.hostId || ''
   const liveTerminal = Boolean(binding?.terminalId) && !stale
+  const botChat = Boolean(binding && !binding.terminalId && binding.kind === 'bot' && binding.botAddress)
   const nicknamed =
     Boolean(pane.title && String(pane.title).trim()) &&
     pane.title.trim() !== (binding?.label || '').trim()
@@ -1022,12 +1024,29 @@ function renderPaneShell(pane) {
                </div>
                <div class="harness-hint">Typed prompts and slash commands go to the real session. Native handoff / copy-context: ↗ or right-click.</div>
              </div>`
-            : binding
-              ? `<div class="empty">
+            : botChat
+              ? `<div class="term">
+               <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="term-label">bot · ${escapeHtml(
+                 binding.botAddress || binding.label || 'chat'
+               )}</span></div>
+               <pre class="screen" data-bot-address="${escapeAttr(
+                 binding.botAddress || ''
+               )}">Chat bot — no live terminal screen.
+Mail goes via orchestration send to bot:${escapeHtml(binding.botAddress || '')}.
+${escapeHtml(binding.taskTitle || '')}</pre>
+               <div class="pane-compose prompt-line">
+                 <span class="prompt-glyph" aria-hidden="true">❯</span>
+                 <input class="compose-input" placeholder="message the bot (orchestration send)" />
+                 <button type="button" class="btn send-btn" data-action="send">Send</button>
+               </div>
+               <div class="harness-hint">Chat bots have no term_ screen in OmniView; Send mails the bot. Open the bot tab in Orca for the full TUI.</div>
+             </div>`
+              : binding
+                ? `<div class="empty">
                    <strong>Bound, waiting for a terminal</strong>
                    <span>${escapeHtml(identity || binding.label || binding.workspaceName || 'Surface')}</span>
                  </div>`
-              : `<div class="empty">
+                : `<div class="empty">
                <strong>Drop a surface here</strong>
                <span>Drag an agent, bot, or terminal from the rail. Use + to add panes one by one.</span>
              </div>`
@@ -1233,23 +1252,37 @@ function navigateComposeHistory(paneId, compose, direction) {
 async function sendFromCompose(paneId, compose) {
   const pane = state.layout?.panes.find((p) => p.id === paneId)
   const terminalId = pane?.binding?.terminalId
-  if (!terminalId) return
+  const botAddress = pane?.binding?.botAddress
+  if (!terminalId && !botAddress) return
   const text = compose.value
   if (!text) return
   pushComposeHistory(paneId, text)
   compose.value = ''
   try {
-    const result = await request('omni.send', { terminalId, text, enter: true })
+    const result = await request('omni.send', {
+      terminalId: terminalId || undefined,
+      botAddress: botAddress || undefined,
+      hostId: pane?.binding?.hostId || undefined,
+      text,
+      enter: true
+    })
     // Prefer the post-send screen from the worker (already coerced, no JSON envelopes).
-    if (result?.screen?.text != null) {
+    if (terminalId && result?.screen?.text != null) {
       state.screens[terminalId] = {
         text: normalizeScreenText(result.screen),
         source: result.screen.source || 'stream'
       }
       patchScreens()
+    } else if (botAddress && result?.accepted) {
+      const node = el.grid.querySelector(
+        `[data-pane-id="${cssEscape(paneId)}"] .screen[data-bot-address]`
+      )
+      if (node) {
+        node.textContent = `Sent to bot:${botAddress}\n\n${text}\n\n(chat bots have no live screen in OmniView — check the bot tab in Orca)`
+      }
     }
     // Soft refresh without remounting — keep caret in this input.
-    setTimeout(() => refreshScreens({ remount: false }), 400)
+    if (terminalId) setTimeout(() => refreshScreens({ remount: false }), 400)
     compose.focus()
   } catch (error) {
     state.error = formatError(error)
@@ -1694,10 +1727,16 @@ function layoutSignature(layout) {
   })
 }
 
+function isBindableSurface(item) {
+  if (!item) return false
+  if (item.terminalId) return true
+  return item.kind === 'bot' && Boolean(item.botAddress || item.sessionId)
+}
+
 function onCatalogDragStart(event) {
   const id = event.currentTarget.getAttribute('data-id')
   const item = state.catalog.find((c) => c.id === id)
-  if (!item?.terminalId) {
+  if (!isBindableSurface(item)) {
     event.preventDefault()
     return
   }
@@ -1761,7 +1800,7 @@ function onPaneDrop(event) {
     const item =
       state.catalog.find((c) => c.id === surfaceId) ||
       (state.drag?.type === 'catalog' ? state.drag.item : null)
-    if (item?.terminalId) {
+    if (isBindableSurface(item)) {
       bindSurfaceToPane(targetId, item)
       state.drag = null
       return
@@ -1779,7 +1818,7 @@ function onPaneDrop(event) {
 function onCatalogDoubleClick(event) {
   const id = event.currentTarget.getAttribute('data-id')
   const item = state.catalog.find((c) => c.id === id)
-  if (!item?.terminalId) {
+  if (!isBindableSurface(item)) {
     if (item?.workspaceId) void request('omni.openWorkspace', { workspaceId: item.workspaceId })
     return
   }
@@ -2125,9 +2164,16 @@ function updateStatus() {
   ]
   if (state.selectedPaneIds.size > 1) parts.push(`${state.selectedPaneIds.size} selected`)
   if (needs > 0) parts.push(`${needs} need you`)
+  if (state.meta?.bots != null) parts.push(`${state.meta.bots} bots`)
+  if (state.meta?.remoteWorkspaces) parts.push(`${state.meta.remoteWorkspaces} remote`)
+  if (state.meta?.cliOk === false) parts.push('CLI offline')
   if (state.error) parts.push(state.error)
+  else if (state.meta?.warnings?.length) parts.push(state.meta.warnings[0])
   el.status.textContent = parts.join(' · ')
-  el.status.classList.toggle('warn', needs > 0 || Boolean(state.error))
+  el.status.classList.toggle(
+    'warn',
+    needs > 0 || Boolean(state.error) || state.meta?.cliOk === false || Boolean(state.meta?.warnings?.length)
+  )
 }
 
 function suggestSessionName() {

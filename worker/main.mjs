@@ -3,10 +3,11 @@
  */
 
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 
 const LAYOUT_KEY = 'omni.layout'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.3.11'
+const PLUGIN_VERSION = '1.3.12'
 
 /**
  * Agent ids Orca's host API accepts for launch/resume (plus a few aliases we
@@ -439,10 +440,44 @@ export default function activate(orca) {
 
   orca.panels.handle('omni.send', async (input) => {
     const terminalId = String(input?.terminalId || '')
+    const botAddress = String(input?.botAddress || '').replace(/^bot:/, '')
     const text = String(input?.text ?? '')
-    if (!terminalId) {
-      throw Object.assign(new Error('terminalId required'), { code: 'invalid_params' })
+    if (!terminalId && !botAddress) {
+      throw Object.assign(new Error('terminalId or botAddress required'), {
+        code: 'invalid_params'
+      })
     }
+
+    // Chat bots have no term_ handle — mail via orchestration CLI.
+    if (!terminalId && botAddress) {
+      const hostId = String(input?.hostId || '')
+      const on =
+        hostId.startsWith('runtime:') ? hostId.slice('runtime:'.length) : null
+      const args = [
+        'orchestration',
+        'send',
+        '--to',
+        `bot:${botAddress}`,
+        '--type',
+        'question',
+        '--subject',
+        'OmniView',
+        '--body',
+        text,
+        '--json'
+      ]
+      const mailed = await runOrcaJsonDetailed(args, {
+        on: on || undefined,
+        timeoutMs: 12000
+      })
+      if (!mailed.ok) {
+        throw Object.assign(new Error(mailed.error || 'bot send failed'), {
+          code: 'action_failed'
+        })
+      }
+      return { accepted: true, screen: null, via: 'orchestration' }
+    }
+
     const result = await orca.host.call('terminal.sendText', {
       terminalId,
       text,
@@ -1253,31 +1288,36 @@ async function buildCatalog(orca) {
   // CLI enrichment: bots + worktrees the host API may omit (paired remotes).
   const cli = await enrichFromCli(orca, catalog, seenTerminals, warnings)
 
-  // Fleet = bindable surfaces only (need a terminal to preview/send).
-  const bindable = catalog.filter((c) => Boolean(c.terminalId))
+  // Terminals/agents need a terminal handle; bots can bind by botAddress (chat send).
+  const bindable = catalog.filter(
+    (c) => Boolean(c.terminalId) || (c.kind === 'bot' && Boolean(c.botAddress || c.sessionId))
+  )
 
   const hosts = [...new Set(bindable.map((c) => c.hostLabel).filter(Boolean))]
   const localWorkspaces = workspaces.filter((w) => hostMeta(w.hostId).hostKind === 'local').length
-  const remoteFromApi = workspaces.length - localWorkspaces
+  const remoteFromApi = workspaces.filter((w) => {
+    const kind = hostMeta(w.hostId).hostKind
+    return kind && kind !== 'local'
+  }).length
   const remoteFromCatalog = bindable.filter((c) => c.hostKind && c.hostKind !== 'local').length
 
   if (remoteFromApi === 0 && remoteFromCatalog === 0) {
     warnings.push(
-      'No remote surfaces yet. OmniView fans out `orca host list` → `worktree ps` / `agent list` per paired server and SSH host; confirm those hosts show in `orca host list --json`.'
+      'No remote surfaces yet. Check `orca host list --json` for kind:environment rows, then Refresh fleet.'
     )
   }
   if (cli.bots > 0 && bindable.filter((c) => c.kind === 'bot').length === 0) {
     warnings.push(
-      `Found ${cli.bots} bot(s) via CLI but none had a terminalId yet (no worker / home terminal). Start bot work or open the bot session, then Refresh fleet.`
+      `Found ${cli.bots} bot(s) via CLI but none were bindable after unwrap — see plugin logs / fleet warnings.`
     )
   }
 
   return {
     catalog: bindable,
     meta: {
-      warnings: warnings.slice(0, 16),
+      warnings: warnings.slice(0, 20),
       localWorkspaces,
-      remoteWorkspaces: Math.max(remoteFromApi, remoteFromCatalog > 0 ? remoteFromCatalog : remoteFromApi),
+      remoteWorkspaces: Math.max(remoteFromApi, remoteFromCatalog),
       hosts,
       agents: bindable.filter((c) => c.kind === 'agent').length,
       bots: bindable.filter((c) => c.kind === 'bot').length,
@@ -1286,6 +1326,7 @@ async function buildCatalog(orca) {
       cliBots: cli.bots,
       cliWorktrees: cli.worktrees,
       cliRoutes: cli.routes || 0,
+      cliOk: cli.cliOk,
       apiMinor: orca.api?.minor ?? null
     }
   }
@@ -1303,117 +1344,66 @@ async function enrichFromCli(orca, catalog, seenTerminals, warnings) {
   let bots = 0
   let worktrees = 0
 
-  const routes = await listCliRoutes(warnings)
-  for (const route of routes) {
-    worktrees += await ingestWorktreePs(catalog, seenTerminals, warnings, route)
-    worktrees += await ingestAgentList(catalog, seenTerminals, warnings, route)
+  // Probe CLI once so empty fleet gets a useful warning (PATH / AppImage / timeout).
+  if (!cliProbe) {
+    cliProbe = await runOrcaJsonDetailed(['host', 'list', '--json'], { timeoutMs: 6000 })
   }
-
-  // bot list from this machine includes paired-server bots (`--on <server>`).
-  // Do not pin --environment local here — that hid remote-owned bots on some builds.
-  const botList = await runOrcaJson(['bot', 'list', '--json'], {})
-  const botRows = extractArray(botList, ['bots', 'items', 'value'])
-  if (botList == null) {
-    warnings.push('orca bot list unavailable — bot catalog may be empty (is `orca` on PATH for the plugin worker?)')
-  }
-
-  for (const bot of botRows) {
-    const name = bot.name || bot.id || bot.slug || bot.address
-    if (!name) continue
-    bots += 1
-    const route = routeForBot(bot)
-    const host = hostMeta(route.hostId)
-
-    const work = await runOrcaJson(
-      ['bot', 'work', 'list', '--bot', String(name), '--json'],
-      route.cli
+  if (!cliProbe.ok) {
+    warnings.push(
+      `orca CLI unavailable (${cliProbe.error || 'unknown'}). Remotes/bots need the desktop CLI on PATH for the plugin worker.`
     )
-    const workers = extractArray(work, ['workers', 'work', 'items', 'value'])
-    for (const worker of workers) {
-      worktrees += 1
-      let wid = worker.worktreeId || worker.workspaceId || worker.id || null
-      let tid =
-        pickTerminalId(worker) ||
-        (wid ? await resolveTerminalForWorktree(wid, route.cli) : null)
-      const label = worker.title || worker.name || worker.task || `worker · ${name}`
-      if (!tid) continue
-      tid = String(tid)
-      if (seenTerminals.has(tid)) {
-        const existing = catalog.find((c) => c.terminalId === tid)
-        if (existing) {
-          existing.kind = 'bot'
-          existing.taskTitle = existing.taskTitle || label
-          existing.projectName = existing.projectName || `Bot · ${name}`
-          existing.botAddress = existing.botAddress || bot.address || name
-        }
-        continue
-      }
-      seenTerminals.add(tid)
-      catalog.push({
-        id: `${wid || name}::${tid}`,
-        workspaceId: wid || null,
-        terminalId: tid,
-        kind: 'bot',
-        label,
-        title: label,
-        agent: worker.agent || bot.agent || null,
-        agentState: worker.state || worker.status || null,
-        sessionId: worker.sessionId || null,
-        taskTitle: worker.task || label,
-        projectName: `Bot · ${name}`,
-        projectId: null,
-        workspaceName: worker.worktreeName || wid || name,
-        workspaceKind: 'worktree',
-        hostId: host.hostId,
-        hostKind: host.hostKind,
-        hostLabel: host.hostLabel,
-        branch: worker.branch || null,
-        status: null,
-        botAddress: bot.address || name,
-        source: 'cli-bot-work'
-      })
-    }
-
-    // Bot home / session terminal (no active worker) — still bindable when CLI exposes it.
-    let homeTid =
-      pickTerminalId(bot) ||
-      (bot.workspaceId || bot.worktreeId
-        ? await resolveTerminalForWorktree(bot.workspaceId || bot.worktreeId, route.cli)
-        : null)
-    if (homeTid && !seenTerminals.has(String(homeTid))) {
-      homeTid = String(homeTid)
-      seenTerminals.add(homeTid)
-      catalog.push({
-        id: `bot:${name}::${homeTid}`,
-        workspaceId: bot.workspaceId || bot.worktreeId || null,
-        terminalId: homeTid,
-        kind: 'bot',
-        label: name,
-        title: bot.purpose || bot.title || null,
-        agent: bot.agent || null,
-        agentState: bot.state || bot.status || null,
-        sessionId: bot.sessionId || null,
-        taskTitle: firstParagraph(bot.purpose || bot.soul || ''),
-        projectName: 'Bots',
-        projectId: null,
-        workspaceName: name,
-        workspaceKind: 'bot',
-        hostId: host.hostId,
-        hostKind: host.hostKind,
-        hostLabel: host.hostLabel,
-        branch: null,
-        status: null,
-        botAddress: bot.address || name,
-        source: 'cli-bot-home'
-      })
-    }
   }
 
-  return { bots, worktrees, routes: routes.length }
+  const routes = await listCliRoutes(warnings)
+
+  // Fan out host scans in parallel — sequential ps/agent-list was multi-second per host.
+  await Promise.all(
+    routes.map(async (route) => {
+      const [wt, ag] = await Promise.all([
+        ingestWorktreePs(catalog, seenTerminals, warnings, route),
+        ingestAgentList(catalog, seenTerminals, warnings, route)
+      ])
+      worktrees += wt + ag
+    })
+  )
+
+  bots += await ingestBots(catalog, seenTerminals, warnings, routes)
+
+  // Parallel host scans can rare-dupe the same terminalId — keep the richest row.
+  dedupeCatalogByTerminal(catalog)
+
+  return { bots, worktrees, routes: routes.length, cliOk: Boolean(cliProbe?.ok) }
+}
+
+function dedupeCatalogByTerminal(catalog) {
+  /** @type {Map<string, number>} */
+  const indexByKey = new Map()
+  for (let i = 0; i < catalog.length; i += 1) {
+    const row = catalog[i]
+    const key = row.terminalId
+      ? `term:${row.terminalId}`
+      : row.kind === 'bot' && row.botAddress
+        ? `bot:${row.botAddress}:${row.source || ''}`
+        : row.id
+    if (!key) continue
+    if (!indexByKey.has(key)) {
+      indexByKey.set(key, i)
+      continue
+    }
+    const prev = catalog[indexByKey.get(key)]
+    // Prefer agent/bot over terminal, and rows that carry an agent id.
+    const score = (r) =>
+      (r.kind === 'bot' ? 3 : r.kind === 'agent' ? 2 : 1) + (r.agent ? 1 : 0) + (r.sessionId ? 1 : 0)
+    if (score(row) >= score(prev)) {
+      catalog[indexByKey.get(key)] = row
+    }
+    catalog.splice(i, 1)
+    i -= 1
+  }
 }
 
 async function listCliRoutes(warnings) {
-  /** @type {Array<{ key: string, label: string, hostId: string, cli: { environment?: string, host?: string } }>} */
+  /** @type {Array<{ key: string, label: string, hostId: string, cli: { environment?: string, host?: string }, on?: string }>} */
   const routes = [
     { key: 'local', label: 'Local', hostId: 'local', cli: { environment: 'local' } }
   ]
@@ -1425,64 +1415,288 @@ async function listCliRoutes(warnings) {
     routes.push(route)
   }
 
-  const hosts = await runOrcaJson(['host', 'list', '--json'], {})
-  if (hosts == null) {
-    warnings.push('orca host list unavailable — paired/SSH CLI discovery limited')
-  }
-  for (const row of extractArray(hosts, ['hosts', 'items', 'value', 'machines'])) {
-    push(routeFromHostRow(row))
+  const hostsResult = await runOrcaJsonDetailed(['host', 'list', '--json'], { timeoutMs: 6000 })
+  if (!hostsResult.ok) {
+    warnings.push(`orca host list failed: ${hostsResult.error || 'unknown'}`)
+  } else {
+    const rows = extractArray(hostsResult.payload, [
+      'hosts',
+      'items',
+      'value',
+      'machines',
+      'entries'
+    ])
+    if (!rows.length) {
+      warnings.push('orca host list returned no rows after JSON unwrap')
+    }
+    for (const row of rows) push(routeFromHostRow(row))
   }
 
-  const envs = await runOrcaJson(['environment', 'list', '--json'], {})
-  for (const row of extractArray(envs, ['environments', 'items', 'value', 'servers'])) {
-    push(routeFromEnvironmentRow(row))
+  const envsResult = await runOrcaJsonDetailed(['environment', 'list', '--json'], {
+    timeoutMs: 6000
+  })
+  if (envsResult.ok) {
+    for (const row of extractArray(envsResult.payload, [
+      'environments',
+      'items',
+      'value',
+      'servers'
+    ])) {
+      push(routeFromEnvironmentRow(row))
+    }
   }
 
   return routes
 }
 
-function routeFromHostRow(row) {
-  if (!row || typeof row !== 'object') return null
-  const rawId = String(row.id || row.hostId || row.selector || row.host || '')
-  const name = String(row.name || row.label || rawId || 'host')
-  const kind = String(row.kind || row.type || row.hostKind || '').toLowerCase()
-
-  if (
-    !rawId ||
-    rawId === 'local' ||
-    kind === 'local' ||
-    row.local === true
-  ) {
-    return { key: 'local', label: name || 'Local', hostId: 'local', cli: { environment: 'local' } }
+/**
+ * Bots are chat-first: bot list rarely has terminalId. Pull workers via
+ * orchestration worker-list + bot chats, and still list the bot home for drag
+ * even when only a botAddress/session exists.
+ */
+async function ingestBots(catalog, seenTerminals, warnings, routes) {
+  let bots = 0
+  const botResult = await runOrcaJsonDetailed(['bot', 'list', '--json'], { timeoutMs: 8000 })
+  const botRows = extractArray(botResult.payload, ['bots', 'items', 'value', 'entries'])
+  if (!botResult.ok) {
+    warnings.push(`orca bot list failed: ${botResult.error || 'unknown'}`)
+    return 0
+  }
+  if (!botRows.length) {
+    warnings.push('orca bot list returned 0 bots (nothing reachable from this Orca)')
   }
 
-  if (rawId.startsWith('ssh:') || kind === 'ssh') {
-    const host = rawId.startsWith('ssh:') ? rawId : `ssh:${rawId.replace(/^ssh:/, '')}`
-    return { key: host, label: name, hostId: host, cli: { host } }
+  // Shared worker list (local + each paired server) — has agentTerminalHandle.
+  const workerLists = await Promise.all(
+    [
+      runOrcaJsonDetailed(['orchestration', 'worker-list', '--json'], {
+        timeoutMs: 8000
+      }),
+      ...routes
+        .filter((r) => r.key !== 'local' && (r.on || r.cli.environment))
+        .slice(0, 6)
+        .map((r) =>
+          runOrcaJsonDetailed(['orchestration', 'worker-list', '--json'], {
+            environment: r.cli.environment,
+            timeoutMs: 8000
+          })
+        )
+    ]
+  )
+
+  /** @type {object[]} */
+  const allWorkers = []
+  for (const result of workerLists) {
+    if (!result.ok) continue
+    allWorkers.push(
+      ...extractArray(result.payload, ['workers', 'items', 'value', 'dispatches', 'entries'])
+    )
   }
 
-  if (rawId.startsWith('runtime:') || kind === 'runtime' || kind === 'paired' || kind === 'environment') {
-    const env = rawId.startsWith('runtime:')
-      ? rawId.slice('runtime:'.length)
-      : String(row.environment || row.name || rawId)
-    if (!env || env === 'local') return null
-    return {
-      key: `runtime:${env}`,
-      label: name,
-      hostId: `runtime:${env}`,
-      cli: { environment: env }
+  for (const bot of botRows) {
+    const name = bot.name || bot.id || bot.slug || bot.address
+    if (!name) continue
+    bots += 1
+    const route = routeForBot(bot)
+    const host = hostMeta(route.hostId)
+    const botAddress = String(bot.address || name).replace(/^bot:/, '')
+    let added = 0
+
+    // 1) orchestration workers that belong to this bot
+    for (const worker of allWorkers) {
+      const workerBot =
+        worker.bot ||
+        worker.botName ||
+        worker.botAddress ||
+        worker.ownerBot ||
+        worker.resource?.bot ||
+        null
+      if (
+        workerBot &&
+        String(workerBot).replace(/^bot:/, '') !== botAddress &&
+        String(workerBot) !== String(name)
+      ) {
+        continue
+      }
+      // If no bot field, still try when task/title mentions the bot — skip if ambiguous.
+      const tid = pickTerminalId(worker)
+      if (!tid) continue
+      const label =
+        worker.title ||
+        worker.taskTitle ||
+        worker.task ||
+        worker.name ||
+        `worker · ${name}`
+      if (seenTerminals.has(String(tid))) {
+        upgradeCatalogSurface(catalog, tid, {
+          kind: 'bot',
+          agent: worker.agent || bot.agent,
+          taskTitle: label,
+          projectName: `Bot · ${name}`,
+          botAddress,
+          label
+        })
+        added += 1
+        continue
+      }
+      seenTerminals.add(String(tid))
+      catalog.push({
+        id: `bot-work:${name}:${tid}`,
+        workspaceId: worker.worktreeId || worker.workspaceId || null,
+        terminalId: String(tid),
+        kind: 'bot',
+        label,
+        title: label,
+        agent: normalizeAgentIdExact(worker.agent) || worker.agent || bot.agent || null,
+        agentState: worker.workerState || worker.state || worker.status || null,
+        sessionId: pickSessionId(worker),
+        taskTitle: label,
+        projectName: `Bot · ${name}`,
+        projectId: null,
+        workspaceName: worker.worktreeName || worker.workspaceName || name,
+        workspaceKind: 'worktree',
+        hostId: host.hostId,
+        hostKind: host.hostKind,
+        hostLabel: host.hostLabel,
+        branch: worker.branch || null,
+        status: null,
+        botAddress,
+        source: 'cli-orchestration-worker'
+      })
+      added += 1
+    }
+
+    // 2) bot work list (hidden CLI) — best effort, no per-worker show() (too slow)
+    const work = await runOrcaJsonDetailed(
+      ['bot', 'work', 'list', '--bot', String(name), '--json'],
+      { ...route.cli, timeoutMs: 6000 }
+    )
+    for (const worker of extractArray(work.payload, ['workers', 'work', 'items', 'value'])) {
+      const tid = pickTerminalId(worker)
+      if (!tid || seenTerminals.has(String(tid))) {
+        if (tid) {
+          upgradeCatalogSurface(catalog, tid, {
+            kind: 'bot',
+            botAddress,
+            projectName: `Bot · ${name}`
+          })
+        }
+        continue
+      }
+      seenTerminals.add(String(tid))
+      const label = worker.title || worker.name || worker.task || `worker · ${name}`
+      catalog.push({
+        id: `${worker.worktreeId || name}::${tid}`,
+        workspaceId: worker.worktreeId || worker.workspaceId || null,
+        terminalId: String(tid),
+        kind: 'bot',
+        label,
+        title: label,
+        agent: worker.agent || bot.agent || null,
+        agentState: worker.state || worker.status || null,
+        sessionId: pickSessionId(worker),
+        taskTitle: worker.task || label,
+        projectName: `Bot · ${name}`,
+        projectId: null,
+        workspaceName: worker.worktreeName || name,
+        workspaceKind: 'worktree',
+        hostId: host.hostId,
+        hostKind: host.hostKind,
+        hostLabel: host.hostLabel,
+        branch: worker.branch || null,
+        status: null,
+        botAddress,
+        source: 'cli-bot-work'
+      })
+      added += 1
+    }
+
+    // 3) Always expose the bot itself for drag — chat bots have no term_ handle.
+    const homeId = `bot:${botAddress}`
+    if (
+      !catalog.some(
+        (c) => c.id === homeId || (c.botAddress === botAddress && c.source === 'cli-bot-home')
+      )
+    ) {
+      const homeTid = pickTerminalId(bot)
+      if (homeTid) seenTerminals.add(String(homeTid))
+      catalog.push({
+        id: homeId,
+        workspaceId: bot.workspaceId || bot.worktreeId || null,
+        terminalId: homeTid || null,
+        kind: 'bot',
+        label: name,
+        title: bot.purpose || bot.title || null,
+        agent: bot.agent || null,
+        agentState: bot.state || bot.status || null,
+        sessionId: pickSessionId(bot),
+        taskTitle: firstParagraph(bot.purpose || bot.soul || ''),
+        projectName: 'Bots',
+        projectId: null,
+        workspaceName: name,
+        workspaceKind: 'bot',
+        hostId: host.hostId,
+        hostKind: host.hostKind,
+        hostLabel: host.hostLabel,
+        branch: null,
+        status: null,
+        botAddress,
+        bindMode: homeTid ? 'terminal' : 'bot-chat',
+        source: 'cli-bot-home'
+      })
+      added += 1
+    }
+
+    if (!added) {
+      /* counted in bots meta even when no bindable surface yet */
     }
   }
 
-  // Bare paired-server name from host list.
-  if (kind === 'server' || row.paired || row.pairingCode || row.environment) {
-    const env = String(row.environment || row.name || rawId)
+  return bots
+}
+
+function routeFromHostRow(row) {
+  if (!row || typeof row !== 'object') return null
+  const kind = String(row.kind || row.type || row.hostKind || '').toLowerCase()
+  const name = String(row.name || row.label || row.machineName || row.id || 'host')
+  const rawId = String(row.id || row.hostId || row.host || '')
+  const selector = String(row.selector || '')
+
+  // Prefer the CLI's own selector string when present ("--environment id" / "--host ssh:…").
+  const envFromSelector = selector.match(/--environment\s+(\S+)/)?.[1]
+  const hostFromSelector = selector.match(/--host\s+(\S+)/)?.[1]
+
+  if (kind === 'local' || rawId === 'local' || row.local === true || hostFromSelector === 'local') {
+    return { key: 'local', label: name || 'Local', hostId: 'local', cli: { environment: 'local' } }
+  }
+
+  if (kind === 'ssh' || rawId.startsWith('ssh:') || (hostFromSelector && hostFromSelector.startsWith('ssh:'))) {
+    const host =
+      hostFromSelector ||
+      (rawId.startsWith('ssh:') ? rawId : `ssh:${rawId.replace(/^ssh:/, '')}`)
+    return { key: host, label: name, hostId: host, cli: { host } }
+  }
+
+  // Paired Remote Orca Server rows are kind: "environment" (not "runtime").
+  if (
+    kind === 'environment' ||
+    kind === 'runtime' ||
+    kind === 'paired' ||
+    kind === 'server' ||
+    rawId.startsWith('runtime:') ||
+    envFromSelector
+  ) {
+    const env =
+      envFromSelector ||
+      (rawId.startsWith('runtime:') ? rawId.slice('runtime:'.length) : '') ||
+      String(row.environment || row.id || row.name || '')
     if (!env || env === 'local') return null
     return {
       key: `runtime:${env}`,
       label: name,
       hostId: `runtime:${env}`,
-      cli: { environment: env }
+      cli: { environment: env },
+      on: env
     }
   }
 
@@ -1518,21 +1732,49 @@ function routeForBot(bot) {
   return { hostId: `runtime:${raw}`, cli: { environment: raw } }
 }
 
+function isTermHandle(value) {
+  if (value == null) return false
+  const s = String(value)
+  return (
+    s.startsWith('term_') ||
+    s.startsWith('term:') ||
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)
+  )
+}
+
 function pickTerminalId(row) {
   if (!row || typeof row !== 'object') return null
-  const direct =
-    row.terminalId ||
-    row.activeTerminalId ||
-    row.primaryTerminalId ||
-    row.agentTerminalId ||
-    row.terminal?.id ||
-    row.agent?.terminalId ||
-    null
-  if (direct) return String(direct)
+  const candidates = [
+    row.terminalId,
+    row.activeTerminalId,
+    row.primaryTerminalId,
+    row.agentTerminalId,
+    row.agentTerminalHandle,
+    row.terminalHandle,
+    row.terminal?.id,
+    row.agent?.terminalId,
+    row.agent?.terminalHandle,
+    // Only accept address when it is a real terminal handle (not orca_session_id:…).
+    typeof row.address === 'string' && isTermHandle(row.address) ? row.address : null
+  ]
+  for (const c of candidates) {
+    if (c) return String(c)
+  }
   if (Array.isArray(row.terminals) && row.terminals[0]) {
     const t = row.terminals[0]
-    return String(t.id || t.terminalId || t || '')
+    const id = t.id || t.terminalId || t.handle || null
+    if (id) return String(id)
   }
+  return null
+}
+
+function pickSessionId(row) {
+  if (!row || typeof row !== 'object') return null
+  const direct = row.sessionId || row.orcaSessionId || null
+  if (direct) return String(direct)
+  const address = String(row.address || '')
+  if (address.startsWith('orca_session_id:')) return address
+  if (address.startsWith('chat:orca_session_id:')) return address.replace(/^chat:/, '')
   return null
 }
 
@@ -1543,25 +1785,27 @@ async function resolveTerminalForWorktree(worktreeId, cli) {
     : `id:${worktreeId}`
   const shown = await runOrcaJson(['worktree', 'show', '--worktree', selector, '--json'], cli)
   if (!shown) return null
+  const root = unwrapCliPayload(shown)
   const row =
-    shown.worktree ||
-    shown.workspace ||
-    shown.result?.worktree ||
-    shown.result?.workspace ||
-    shown.data?.worktree ||
+    root?.worktree ||
+    root?.workspace ||
+    (typeof root === 'object' ? root : null) ||
     shown
   return pickTerminalId(row)
 }
 
 async function ingestWorktreePs(catalog, seenTerminals, warnings, route) {
-  const ps = await runOrcaJson(['worktree', 'ps', '--json'], route.cli)
-  const rows = extractArray(ps, ['worktrees', 'workspaces', 'items', 'value'])
-  if (ps == null) {
-    if (route.key === 'local') {
-      warnings.push('orca worktree ps unavailable — CLI fleet discovery skipped')
-    } else {
-      warnings.push(`orca worktree ps failed on ${route.label}`)
-    }
+  const psResult = await runOrcaJsonDetailed(['worktree', 'ps', '--json'], {
+    ...route.cli,
+    timeoutMs: 10000
+  })
+  const rows = extractArray(psResult.payload, ['worktrees', 'workspaces', 'items', 'value'])
+  if (!psResult.ok) {
+    warnings.push(
+      route.key === 'local'
+        ? `orca worktree ps failed: ${psResult.error || 'unknown'}`
+        : `orca worktree ps failed on ${route.label}: ${psResult.error || 'unknown'}`
+    )
     return 0
   }
   let count = 0
@@ -1569,11 +1813,9 @@ async function ingestWorktreePs(catalog, seenTerminals, warnings, route) {
     count += 1
     const wsId = row.id || row.workspaceId || row.worktreeId
     if (!wsId) continue
-    let terminalId = pickTerminalId(row)
-    if (!terminalId) {
-      terminalId = await resolveTerminalForWorktree(wsId, route.cli)
-    }
-    const addressEnv = row.address?.environment
+    const addressEnv =
+      row.address?.environment ||
+      (typeof row.address === 'object' ? row.address?.environment : null)
     const hostId =
       route.hostId !== 'local'
         ? route.hostId
@@ -1583,71 +1825,179 @@ async function ingestWorktreePs(catalog, seenTerminals, warnings, route) {
           (addressEnv && addressEnv !== 'local' ? `runtime:${addressEnv}` : null) ||
           (row.environment && row.environment !== 'local' ? `runtime:${row.environment}` : 'local')
     const host = hostMeta(hostId)
-    const listedHint = {
-      agent: row.agent || row.agentIdentity || null,
-      title: row.name || row.displayName || null,
-      task: row.task || null,
-      state: row.workspaceStatus || row.status || null,
-      sessionId: row.sessionId || null
-    }
-    // worktree ps may embed per-pane agents — prefer the one matching this terminal.
-    if (Array.isArray(row.agents) && row.agents.length) {
-      const match =
-        row.agents.find((a) => a?.terminalId && String(a.terminalId) === String(terminalId)) ||
-        row.agents[0]
-      if (match) {
-        listedHint.agent = match.agent || match.agentIdentity || listedHint.agent
-        listedHint.title = match.title || listedHint.title
-        listedHint.state = match.state || listedHint.state
-        listedHint.sessionId = match.sessionId || match.orcaSessionId || listedHint.sessionId
-        listedHint.task = match.task || listedHint.task
-        if (!terminalId) terminalId = pickTerminalId(match)
+    const projectName = row.project || row.repo || 'CLI worktrees'
+    const workspaceName = row.name || row.displayName || wsId
+
+    // Nested agents[] is the real surface list for many Orca builds.
+    const agents = Array.isArray(row.agents) ? row.agents : []
+    for (const agentRow of agents) {
+      const tid = pickTerminalId(agentRow)
+      if (!tid) continue
+      const resolved = resolveSurfaceAgent(
+        {
+          title: agentRow.displayName || agentRow.title || agentRow.prompt,
+          agentIdentity: agentRow.agentType || agentRow.agentIdentity,
+          agent: agentRow.agentType || agentRow.agent
+        },
+        {
+          agent: agentRow.agentType || agentRow.agent,
+          title: agentRow.displayName || agentRow.title,
+          state: agentRow.state,
+          sessionId: pickSessionId(agentRow),
+          task: agentRow.taskTitle ? { title: agentRow.taskTitle } : agentRow.task
+        }
+      )
+      const kind = classifyKindFromResolved(resolved)
+      if (seenTerminals.has(String(tid))) {
+        upgradeCatalogSurface(catalog, tid, {
+          kind,
+          agent: resolved.agentId,
+          agentState: resolved.state || agentRow.state,
+          sessionId: resolved.sessionId || pickSessionId(agentRow),
+          taskTitle: resolved.taskTitle || agentRow.taskTitle,
+          label: resolved.title || workspaceName
+        })
+        continue
       }
-    }
-    if (!terminalId) continue
-    const resolved = resolveSurfaceAgent(
-      {
-        title: row.name || row.displayName,
-        agentIdentity: row.agentIdentity,
-        agent: row.agent
-      },
-      listedHint
-    )
-    const kind = classifyKindFromResolved(resolved)
-    if (seenTerminals.has(String(terminalId))) {
-      upgradeCatalogSurface(catalog, terminalId, {
+      seenTerminals.add(String(tid))
+      catalog.push({
+        id: `${wsId}::${tid}`,
+        workspaceId: wsId,
+        terminalId: String(tid),
         kind,
+        label: resolved.title || workspaceName || String(tid),
+        title: agentRow.prompt || row.comment || null,
+        agent: resolved.agentId,
+        agentState: resolved.state || agentRow.state || null,
+        sessionId: resolved.sessionId || pickSessionId(agentRow),
+        taskTitle: resolved.taskTitle || agentRow.taskTitle || null,
+        projectName,
+        projectId: row.repoId || null,
+        workspaceName,
+        workspaceKind: row.kind || 'worktree',
+        hostId: host.hostId,
+        hostKind: host.hostKind,
+        hostLabel: host.hostLabel === host.hostId ? route.label : host.hostLabel,
+        branch: row.branch || null,
+        status: null,
+        source: `cli-worktree-ps-agent:${route.key}`
+      })
+    }
+
+    // Nested terminals[] when present.
+    const terminals = Array.isArray(row.terminals) ? row.terminals : []
+    for (const term of terminals) {
+      const tid = pickTerminalId(term) || (term.id ? String(term.id) : null)
+      if (!tid || seenTerminals.has(String(tid))) continue
+      const agentMatch = agents.find((a) => pickTerminalId(a) === String(tid))
+      const resolved = resolveSurfaceAgent(term, agentMatch || null)
+      seenTerminals.add(String(tid))
+      catalog.push({
+        id: `${wsId}::${tid}`,
+        workspaceId: wsId,
+        terminalId: String(tid),
+        kind: classifyKindFromResolved(resolved),
+        label: resolved.title || term.title || workspaceName || String(tid),
+        title: term.title || null,
         agent: resolved.agentId,
         agentState: resolved.state,
         sessionId: resolved.sessionId,
         taskTitle: resolved.taskTitle,
-        label: resolved.title || row.name || row.displayName
+        projectName,
+        projectId: row.repoId || null,
+        workspaceName,
+        workspaceKind: row.kind || 'worktree',
+        hostId: host.hostId,
+        hostKind: host.hostKind,
+        hostLabel: host.hostLabel === host.hostId ? route.label : host.hostLabel,
+        branch: row.branch || null,
+        status: null,
+        source: `cli-worktree-ps-term:${route.key}`
       })
-      continue
     }
-    seenTerminals.add(String(terminalId))
-    catalog.push({
-      id: `${wsId}::${terminalId}`,
-      workspaceId: wsId,
-      terminalId: String(terminalId),
-      kind,
-      label: resolved.title || row.name || row.displayName || String(terminalId),
-      title: row.comment || null,
-      agent: resolved.agentId,
-      agentState: resolved.state || row.workspaceStatus || row.status || null,
-      sessionId: resolved.sessionId,
-      taskTitle: resolved.taskTitle,
-      projectName: row.project || row.repo || 'CLI worktrees',
-      projectId: row.repoId || null,
-      workspaceName: row.name || row.displayName || wsId,
-      workspaceKind: row.kind || 'worktree',
-      hostId: host.hostId,
-      hostKind: host.hostKind,
-      hostLabel: host.hostLabel === host.hostId ? route.label : host.hostLabel,
-      branch: row.branch || null,
-      status: null,
-      source: `cli-worktree-ps:${route.key}`
-    })
+
+    // Fallback: workspace-level terminal id only (no nested agents/terminals).
+    if (!agents.length && !terminals.length) {
+      let terminalId = pickTerminalId(row)
+      if (!terminalId) continue
+      const resolved = resolveSurfaceAgent(
+        { title: workspaceName, agentIdentity: row.agentIdentity, agent: row.agent },
+        {
+          agent: row.agent || row.agentIdentity,
+          title: workspaceName,
+          state: row.workspaceStatus || row.status,
+          sessionId: row.sessionId,
+          task: row.task
+        }
+      )
+      if (seenTerminals.has(String(terminalId))) {
+        upgradeCatalogSurface(catalog, terminalId, {
+          kind: classifyKindFromResolved(resolved),
+          agent: resolved.agentId,
+          label: workspaceName
+        })
+        continue
+      }
+      seenTerminals.add(String(terminalId))
+      catalog.push({
+        id: `${wsId}::${terminalId}`,
+        workspaceId: wsId,
+        terminalId: String(terminalId),
+        kind: classifyKindFromResolved(resolved),
+        label: resolved.title || workspaceName || String(terminalId),
+        title: row.comment || null,
+        agent: resolved.agentId,
+        agentState: resolved.state || row.workspaceStatus || row.status || null,
+        sessionId: resolved.sessionId,
+        taskTitle: resolved.taskTitle,
+        projectName,
+        projectId: row.repoId || null,
+        workspaceName,
+        workspaceKind: row.kind || 'worktree',
+        hostId: host.hostId,
+        hostKind: host.hostKind,
+        hostLabel: host.hostLabel === host.hostId ? route.label : host.hostLabel,
+        branch: row.branch || null,
+        status: null,
+        source: `cli-worktree-ps:${route.key}`
+      })
+    }
+
+    // Remote workspaces often need an explicit terminal list on that environment.
+    if (route.key !== 'local' && !terminals.length) {
+      const listed = await runOrcaJsonDetailed(
+        ['terminal', 'list', '--worktree', `id:${wsId}`, '--json'],
+        { ...route.cli, timeoutMs: 6000 }
+      )
+      for (const term of extractArray(listed.payload, ['terminals', 'items', 'value'])) {
+        const tid = pickTerminalId(term) || (term.id ? String(term.id) : null)
+        if (!tid || seenTerminals.has(String(tid))) continue
+        const resolved = resolveSurfaceAgent(term, null)
+        seenTerminals.add(String(tid))
+        catalog.push({
+          id: `${wsId}::${tid}`,
+          workspaceId: wsId,
+          terminalId: String(tid),
+          kind: classifyKindFromResolved(resolved),
+          label: resolved.title || term.title || workspaceName || String(tid),
+          title: term.title || null,
+          agent: resolved.agentId,
+          agentState: resolved.state,
+          sessionId: resolved.sessionId,
+          taskTitle: resolved.taskTitle,
+          projectName,
+          projectId: row.repoId || null,
+          workspaceName,
+          workspaceKind: row.kind || 'worktree',
+          hostId: host.hostId,
+          hostKind: host.hostKind,
+          hostLabel: host.hostLabel === host.hostId ? route.label : host.hostLabel,
+          branch: row.branch || null,
+          status: null,
+          source: `cli-terminal-list:${route.key}`
+        })
+      }
+    }
   }
   return count
 }
@@ -1716,45 +2066,124 @@ function firstParagraph(text) {
   return t.split(/\n\n/)[0].slice(0, 160)
 }
 
-function extractArray(payload, keys) {
-  if (!payload) return []
+/**
+ * Orca CLI almost always wraps payloads as `{ ok, result }` (sometimes `data`).
+ * Older OmniView only looked at top-level keys, so bot/host/worktree lists
+ * parsed as empty even when the CLI succeeded.
+ */
+function unwrapCliPayload(payload) {
+  if (payload == null) return payload
   if (Array.isArray(payload)) return payload
+  if (typeof payload !== 'object') return payload
+  if (payload.result != null) return payload.result
+  if (payload.data != null) return payload.data
+  if (payload.value != null) return payload.value
+  return payload
+}
+
+function extractArray(payload, keys) {
+  const root = unwrapCliPayload(payload)
+  if (!root) return []
+  if (Array.isArray(root)) return root
+  if (typeof root !== 'object') return []
   for (const key of keys) {
-    if (Array.isArray(payload[key])) return payload[key]
+    if (Array.isArray(root[key])) return root[key]
   }
-  // Some CLI envelopes: { ok: true, data: { bots: [...] } }
-  if (payload.data && typeof payload.data === 'object') {
-    for (const key of keys) {
-      if (Array.isArray(payload.data[key])) return payload.data[key]
+  // Nested one more level (result.bots, result.items, …)
+  for (const nestKey of ['result', 'data', 'value', 'payload']) {
+    const nest = root[nestKey]
+    if (!nest) continue
+    if (Array.isArray(nest)) return nest
+    if (typeof nest === 'object') {
+      for (const key of keys) {
+        if (Array.isArray(nest[key])) return nest[key]
+      }
     }
-    if (Array.isArray(payload.data)) return payload.data
   }
   return []
 }
 
+let cachedOrcaBin = undefined
+let cliProbe = null
+
+function resolveOrcaBin() {
+  if (cachedOrcaBin !== undefined) return cachedOrcaBin
+  const candidates = [
+    process.env.ORCA_CLI,
+    process.env.ORCA_BIN,
+    process.env.ORCA_PATH,
+    'orca',
+    '/usr/local/bin/orca',
+    '/opt/homebrew/bin/orca',
+    '/opt/orca/bin/orca',
+    `${process.env.HOME || ''}/.local/bin/orca`,
+    `${process.env.HOME || ''}/.orca/bin/orca`,
+    '/Applications/Orca.app/Contents/Resources/orca'
+  ].filter(Boolean)
+  for (const candidate of candidates) {
+    if (candidate === 'orca') {
+      cachedOrcaBin = 'orca'
+      return cachedOrcaBin
+    }
+    try {
+      if (existsSync(candidate)) {
+        cachedOrcaBin = candidate
+        return cachedOrcaBin
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  cachedOrcaBin = 'orca'
+  return cachedOrcaBin
+}
+
 /**
  * @param {string[]} args
- * @param {{ environment?: string | null, host?: string | null, timeoutMs?: number }} [route]
+ * @param {{ environment?: string | null, host?: string | null, on?: string | null, timeoutMs?: number }} [route]
+ * @returns {Promise<{ ok: boolean, payload: any, error?: string, code?: number | null }>}
  */
-function runOrcaJson(args, route = {}) {
+function runOrcaJsonDetailed(args, route = {}) {
   return new Promise((resolve) => {
     const argv = [...args]
     // Prefer --host for SSH targets; --environment for paired servers / local pin.
-    // Omit both when the caller wants the CLI default (e.g. bot list across --on remotes).
+    // --on is used by orchestration / some bot routes for paired servers.
     if (route.host) {
       argv.push('--host', String(route.host))
     } else if (route.environment) {
       argv.push('--environment', String(route.environment))
     }
+    if (route.on) {
+      argv.push('--on', String(route.on))
+    }
+    const bin = resolveOrcaBin()
     let child
     try {
-      child = spawn('orca', argv, {
-        cwd: '/',
-        env: process.env,
+      child = spawn(bin, argv, {
+        cwd: process.env.HOME || '/',
+        env: {
+          ...process.env,
+          // Prefer the desktop's own runtime when the plugin worker PATH is thin.
+          PATH: [
+            process.env.PATH || '',
+            '/usr/local/bin',
+            '/opt/homebrew/bin',
+            '/opt/orca/bin',
+            `${process.env.HOME || ''}/.local/bin`,
+            `${process.env.HOME || ''}/.orca/bin`
+          ]
+            .filter(Boolean)
+            .join(':')
+        },
         stdio: ['ignore', 'pipe', 'pipe']
       })
-    } catch {
-      resolve(null)
+    } catch (error) {
+      resolve({
+        ok: false,
+        payload: null,
+        error: `spawn failed: ${error?.message || error}`,
+        code: null
+      })
       return
     }
     const chunks = []
@@ -1765,43 +2194,73 @@ function runOrcaJson(args, route = {}) {
       } catch {
         /* ignore */
       }
-      resolve(null)
-    }, route.timeoutMs || 10000)
+      resolve({
+        ok: false,
+        payload: null,
+        error: `timeout after ${route.timeoutMs || 8000}ms`,
+        code: null
+      })
+    }, route.timeoutMs || 8000)
     child.stdout.on('data', (d) => chunks.push(d))
     child.stderr.on('data', (d) => errChunks.push(d))
-    child.on('error', () => {
+    child.on('error', (error) => {
       clearTimeout(timer)
-      resolve(null)
+      resolve({
+        ok: false,
+        payload: null,
+        error: error?.message || String(error),
+        code: null
+      })
     })
     child.on('close', (code) => {
       clearTimeout(timer)
+      const raw = Buffer.concat(chunks).toString('utf8').trim()
+      const stderr = Buffer.concat(errChunks).toString('utf8').trim()
       if (code !== 0) {
-        resolve(null)
+        resolve({
+          ok: false,
+          payload: null,
+          error: stderr.slice(0, 240) || `exit ${code}`,
+          code
+        })
         return
       }
-      const raw = Buffer.concat(chunks).toString('utf8').trim()
       if (!raw) {
-        resolve(null)
+        resolve({ ok: false, payload: null, error: 'empty stdout', code })
         return
       }
       try {
-        resolve(JSON.parse(raw))
+        resolve({ ok: true, payload: JSON.parse(raw), code })
+        return
       } catch {
-        // Some builds wrap JSON after a log line — take the last {...} block.
-        const start = raw.lastIndexOf('{')
-        const end = raw.lastIndexOf('}')
+        const start = raw.indexOf('{') >= 0 ? raw.indexOf('{') : raw.indexOf('[')
+        const endObj = raw.lastIndexOf('}')
+        const endArr = raw.lastIndexOf(']')
+        const end = Math.max(endObj, endArr)
         if (start >= 0 && end > start) {
           try {
-            resolve(JSON.parse(raw.slice(start, end + 1)))
+            resolve({ ok: true, payload: JSON.parse(raw.slice(start, end + 1)), code })
             return
           } catch {
             /* fall through */
           }
         }
-        resolve(null)
+        resolve({
+          ok: false,
+          payload: null,
+          error: `json parse failed (${raw.slice(0, 80)})`,
+          code
+        })
       }
     })
   })
+}
+
+/** Back-compat: return unwrapped payload or null. */
+async function runOrcaJson(args, route = {}) {
+  const result = await runOrcaJsonDetailed(args, route)
+  if (!result.ok) return null
+  return result.payload
 }
 
 function formatContextText(context) {
