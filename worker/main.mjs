@@ -31,7 +31,7 @@ import { interpretAgentShow, mergeLiveTerminal, pairedEnvironment } from './surf
 const LAYOUT_KEY = 'deck.layout'
 const CATALOG_CACHE_KEY = 'deck.catalogCache'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.5.4'
+const PLUGIN_VERSION = '1.5.5'
 const CREATE_FRESH_MS = 20000
 const GROUP_LIST_UNSUPPORTED_MS = 10 * 60 * 1000
 

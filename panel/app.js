@@ -1479,11 +1479,13 @@ function renderPaneShell(pane) {
               )}">${escapeHtml(shortHost(host))}</span>`
             : ''
         }
-        <button class="icon-btn" type="button" data-action="focus" title="${
-          binding.kind === 'group'
-            ? 'Show this group in Orca. Does not start anything new.'
-            : 'Show this in Orca if it is already open. Does not wake an asleep session.'
-        }" ${live ? '' : 'disabled'}>↗</button>
+        <button class="icon-btn" type="button" data-action="focus" title="${escapeAttr(
+          !binding
+            ? 'Nothing in this pane yet'
+            : binding.kind === 'group'
+              ? 'Show this group in Orca. Does not start anything new.'
+              : 'Show this in Orca if it is already open. Does not wake an asleep session.'
+        )}" ${live ? '' : 'disabled'}>↗</button>
         <button class="icon-btn" type="button" data-action="clear" title="Clear pane">×</button>
       </div>
     </header>
