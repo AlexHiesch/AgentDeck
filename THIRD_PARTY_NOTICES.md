@@ -2,7 +2,7 @@
 
 ## Orca
 
-OmniView bundles icon artwork copied from [Orca](https://github.com/stablyai/orca) so its
+AgentDeck bundles icon artwork copied from [Orca](https://github.com/stablyai/orca) so its
 panes show the same marks as Orca's own tabs:
 
 - `panel/icons/agents/*.png`: agent favicons (`src/shared/agent-icons`)
