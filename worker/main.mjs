@@ -26,11 +26,12 @@ import {
   isCliUnsupported,
   readGroupDatabase
 } from './groups.mjs'
+import { interpretAgentShow, mergeLiveTerminal, pairedEnvironment } from './surface-state.mjs'
 
 const LAYOUT_KEY = 'deck.layout'
 const CATALOG_CACHE_KEY = 'deck.catalogCache'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.5.3'
+const PLUGIN_VERSION = '1.5.4'
 const CREATE_FRESH_MS = 20000
 const GROUP_LIST_UNSUPPORTED_MS = 10 * 60 * 1000
 
@@ -536,57 +537,88 @@ export default function activate(orca) {
   })
 
   handle('deck.focus', async (input) => {
-    const terminalId = String(input?.terminalId || '')
+    let terminalId = String(input?.terminalId || '')
     const workspaceId = input?.workspaceId ? String(input.workspaceId) : null
-    // Default: terminal.focus only. workspace.open can reshuffle the window and
-    // hide AgentDeck (seen with some harnesses e.g. Copilot). Opt in with openWorkspace.
-    const openWorkspace = Boolean(input?.openWorkspace)
+    // The arrow only reveals a surface that is already open. Wake (or the
+    // explicit "open workspace" action) is what reopens an asleep session.
+    const wake = Boolean(input?.wake)
+    const openWorkspace = Boolean(input?.openWorkspace) || wake
     let openedWorkspace = false
-    if (openWorkspace && workspaceId && orca.host.has('workspace.open')) {
-      try {
-        await orca.host.call('workspace.open', { workspaceId })
-        openedWorkspace = true
-      } catch {
-        /* best effort */
+    const target = normalizeTarget(input)
+    if (target?.groupId) {
+      const groupWorkspace = workspaceId || target.workspaceId
+      if (groupWorkspace && orca.host.has('workspace.open')) {
+        try {
+          await orca.host.call('workspace.open', { workspaceId: groupWorkspace })
+          return { focused: true, openedWorkspace: true, via: 'workspace' }
+        } catch (error) {
+          return { focused: false, reason: error?.message || String(error), openedWorkspace }
+        }
+      }
+      return {
+        focused: false,
+        reason: environmentForChat(target)
+          ? 'This group has no workspace open in this window'
+          : 'This group has no workspace to open',
+        openedWorkspace
       }
     }
-    const target = normalizeTarget(input)
+    if (target?.botAddress && !terminalId) {
+      return openBotInThisWindow(orca, target, openedWorkspace)
+    }
+    const liveTerminal = liveTerminalId(terminalId, target)
+    if (liveTerminal) terminalId = liveTerminal
+    else terminalId = ''
+
     if (!terminalId) {
       if (!target) return { focused: false, openedWorkspace }
-      if (target.groupId) {
-        const groupWorkspace = workspaceId || target.workspaceId
-        if (groupWorkspace && orca.host.has('workspace.open')) {
+      const shown = await showAgentPlace(target)
+      if (shown?.terminalId && shown.open !== false) terminalId = shown.terminalId
+      if (!terminalId) {
+        if (shown?.open === false && !wake && !openWorkspace) {
+          return {
+            focused: false,
+            asleep: true,
+            reason:
+              'This session is not open in Orca. The pane is only its saved transcript. Wake opens it.',
+            openedWorkspace
+          }
+        }
+        const environment = environmentForChat(target)
+        const ws =
+          workspaceId || target.workspaceId || shown?.workspaceId || workspaceIdForSession(target.chatId || target.sessionId)
+        // A paired-server chat used to stop here ("open it in the window that runs it")
+        // even when this desktop can show that workspace. An asleep local session
+        // must not take this path: opening the workspace starts the conversation again.
+        const mayOpen =
+          Boolean(ws) &&
+          orca.host.has('workspace.open') &&
+          (wake || openWorkspace || shown?.open === true || (shown?.open == null && Boolean(environment)))
+        if (mayOpen) {
           try {
-            await orca.host.call('workspace.open', { workspaceId: groupWorkspace })
-            return { focused: true, openedWorkspace: true, via: 'workspace' }
+            await orca.host.call('workspace.open', { workspaceId: ws })
+            return { focused: true, openedWorkspace: true, via: 'workspace', woke: wake || shown?.open === false }
           } catch (error) {
             return { focused: false, reason: error?.message || String(error), openedWorkspace }
           }
         }
         return {
           focused: false,
-          reason: environmentForChat(target)
-            ? 'Open this group in the Orca window on that server'
-            : 'This group has no workspace to open',
+          asleep: !environment,
+          reason: environment
+            ? 'This chat is on a paired server and Orca did not give a workspace to open'
+            : 'This session is not open in Orca. The pane is only its saved transcript. Wake opens it.',
           openedWorkspace
         }
       }
-      if (target.botAddress) {
-        return openBotInThisWindow(orca, target, openedWorkspace)
-      }
-      const environment = environmentForChat(target)
-      if (!environment && workspaceId && !openedWorkspace && orca.host.has('workspace.open')) {
-        try {
-          await orca.host.call('workspace.open', { workspaceId })
-          return { focused: true, openedWorkspace: true }
-        } catch (error) {
-          return { focused: false, reason: error?.message || String(error), openedWorkspace }
-        }
-      }
-      return {
-        focused: openedWorkspace,
-        reason: openedWorkspace ? null : 'Open this chat in the Orca window that runs it',
-        openedWorkspace
+    }
+
+    if (openWorkspace && workspaceId && !openedWorkspace && orca.host.has('workspace.open')) {
+      try {
+        await orca.host.call('workspace.open', { workspaceId })
+        openedWorkspace = true
+      } catch {
+        /* The terminal focus below still moves the pane. */
       }
     }
     const environment = environmentForTerminal(terminalId, input?.hostId)
@@ -608,7 +640,6 @@ export default function activate(orca) {
     })
     const navigated = cliSaysFocused(switched.payload)
     if (switched.ok && navigated !== false) return { focused: true, openedWorkspace, via: 'cli' }
-    // A remote bot's terminal often has nothing to show here. Open its chat instead.
     if (target?.botAddress) {
       const chat = await openBotInThisWindow(orca, target, openedWorkspace)
       if (chat.focused) return chat
@@ -667,9 +698,9 @@ export default function activate(orca) {
     pane.title = ''
     session.updatedAt = Date.now()
     await saveStore(orca, store)
+    // The next catalog read should notice the new terminal. Don't also force a
+    // full CLI rescan: that rewrites the pane while the first frame is still settling.
     fleet.at = 0
-    cliFleet.dueNow = true
-    void refreshCliFleet(orca).catch(() => false)
     return { layout: activeLayoutView(store), store: publicStore(store), surface }
   })
 
@@ -694,9 +725,12 @@ export default function activate(orca) {
       setTimeout(() => void refreshScreen(orca, resolved, { preferCli, force: true }), 900)
       return { accepted: true, screen: null, via: sent.via, key }
     }
-    // agent send only accepts chat sessions; terminal agents need the PTY / orchestration path.
+    // agent send only accepts a chat with no terminal. A harness that still has
+    // a PTY gets the keystrokes there; the pane follows that PTY until the transcript catches up.
     const asChat = Boolean(
-      resolved.chatId || (resolved.botAddress && !resolved.terminalId) || resolved.kind === 'bot'
+      ((resolved.chatId || resolved.sessionId) && !resolved.terminalId) ||
+        (resolved.botAddress && !resolved.terminalId) ||
+        resolved.kind === 'bot'
     )
     const sent = asChat
       ? await sendToChat(
@@ -712,11 +746,12 @@ export default function activate(orca) {
     entry.pending = true
     entry.nextAt = 0
     entry.unchanged = 0
+    // Keep painting the live terminal under the transcript for a few seconds
+    // after a send. The transcript itself does not include the keystrokes yet.
+    if (resolved.terminalId) entry.followLiveUntil = Date.now() + 8000
     const preferCli = (await getSetting(orca, 'preferScreenCli')) !== false
-    setTimeout(
-      () => void refreshScreen(orca, target, { preferCli, force: true }),
-      asChat ? 900 : 250
-    )
+    setTimeout(() => void refreshScreen(orca, resolved, { preferCli, force: true }), asChat ? 400 : 250)
+    setTimeout(() => void refreshScreen(orca, resolved, { preferCli, force: true }), 1200)
     return { accepted: true, screen: null, via: sent.via, key }
   })
 
@@ -2711,6 +2746,25 @@ async function listInstalledAgents(workspace) {
 
 async function createTerminalInWorkspace(orca, workspace, title) {
   const environment = environmentFromHost(workspace.hostId)
+  const args = ['terminal', 'create', '--worktree', worktreeSelector(workspace.id), '--json']
+  if (title) args.push('--title', title)
+  // No --focus. A headless paired server throws "No renderer window", and focus
+  // would cover AgentDeck. Local interactive creates are renderer-backed, so the
+  // shell starts at the window's columns instead of an 80×24 background PTY.
+  const created = await runOrca(args, { environment, timeoutMs: 20000 })
+  const described = created.ok ? describeLaunch(created.payload) : null
+  if (described?.terminalId) {
+    const surface = terminalSurface(workspace, described.terminalId, title)
+    surface.freshUntil = Date.now() + CREATE_FRESH_MS
+    return surface
+  }
+  // The CLI said it created one but we could not read the id. Don't call the
+  // host API as well — that would open a second terminal.
+  if (created.ok) {
+    throw Object.assign(new Error('Terminal was created but Orca did not return its id'), {
+      code: 'action_failed'
+    })
+  }
   /** @type {string | null} */
   let hostError = null
   if (!environment && orca.host.has('terminal.create')) {
@@ -2719,7 +2773,7 @@ async function createTerminalInWorkspace(orca, workspace, title) {
         workspaceId: workspace.id,
         ...(title ? { title } : {})
       })
-      const terminalId = result?.terminalId || result?.id
+      const terminalId = result?.terminalId
       if (terminalId) {
         const surface = terminalSurface(workspace, terminalId, title)
         surface.freshUntil = Date.now() + CREATE_FRESH_MS
@@ -2728,25 +2782,12 @@ async function createTerminalInWorkspace(orca, workspace, title) {
       hostError = 'terminal.create returned no terminal'
     } catch (error) {
       hostError = error?.message || String(error)
-      if (!isHostMethodMissing(error)) {
-        /* The CLI can still create it when the in-process call is refused. */
-      }
     }
   }
-  const args = ['terminal', 'create', '--worktree', worktreeSelector(workspace.id), '--json']
-  if (title) args.push('--title', title)
-  const created = await runOrca(args, { environment, timeoutMs: 20000 })
-  const described = created.ok ? describeLaunch(created.payload) : null
-  const terminalId = described?.terminalId
-  if (!created.ok || !terminalId) {
-    const detail = [hostError, created.error || described?.detail || 'terminal create failed']
-      .filter(Boolean)
-      .join(' · ')
-    throw Object.assign(new Error(`Could not create a terminal (${detail})`), { code: 'action_failed' })
-  }
-  const surface = terminalSurface(workspace, terminalId, title)
-  surface.freshUntil = Date.now() + CREATE_FRESH_MS
-  return surface
+  const detail = [hostError, created.error || described?.detail || 'terminal create failed']
+    .filter(Boolean)
+    .join(' · ')
+  throw Object.assign(new Error(`Could not create a terminal (${detail})`), { code: 'action_failed' })
 }
 
 async function launchAgentInWorkspace(orca, workspace, { agent, prompt }) {
@@ -3579,20 +3620,35 @@ function environmentFromHost(hostId) {
 
 /** Map a host id, bot `--on`, or route label to the CLI `--environment` selector (prefer id). */
 function resolveCliEnvironment(...hints) {
-  const routes = cliFleet.routes?.list || []
-  for (const hint of hints) {
-    if (hint == null || hint === '') continue
-    let value = String(hint)
-    if (value.startsWith('runtime:')) value = value.slice('runtime:'.length)
-    if (!value || value === 'local') continue
-    const hit = routes.find(
-      (r) => r.environment === value || r.name === value || r.label === value || r.key === `runtime:${value}`
-    )
-    if (hit?.environment) return hit.environment
-    // Unknown to the cache — still pass through; Orca resolves names and ids.
-    return value
-  }
-  return null
+  return pairedEnvironment(hints, cliFleet.routes?.list || [])
+}
+
+/** A terminal id that is actually in the current fleet, not a stale handle on a saved transcript. */
+function liveTerminalId(explicit, target) {
+  const rows = [...(cliFleet.rows || []), ...(fleet.value?.catalog || [])]
+  const wanted = explicit ? String(explicit) : ''
+  if (wanted && rows.some((row) => row.terminalId && String(row.terminalId) === wanted)) return wanted
+  const id = target?.chatId || target?.sessionId
+  // A shell has no session. Focusing it does not reopen a saved conversation.
+  if (wanted && !id) return wanted
+  if (!id) return null
+  const hit = rows.find(
+    (row) => row.terminalId && (row.sessionId === id || row.chatId === id)
+  )
+  return hit ? String(hit.terminalId) : null
+}
+
+/** Where `agent show` says this session is. Null when the command cannot answer. */
+async function showAgentPlace(target) {
+  const id = target?.chatId || target?.sessionId
+  if (!id) return null
+  const environment = environmentForChat(target)
+  const result = await runOrca(['agent', 'show', `${SESSION_ADDRESS_PREFIX}${id}`, '--json'], {
+    environment,
+    timeoutMs: 8000
+  })
+  if (!result.ok) return null
+  return interpretAgentShow(unwrapCliPayload(result.payload))
 }
 
 /** Where a chat or bot is answered from: a paired server, or null for this computer. */
@@ -3864,7 +3920,9 @@ async function doRefreshScreen(orca, terminalId, entry, hostHint, opts) {
   const cliAllowed = opts.preferCli !== false && now >= cliDownUntil && now >= entry.cliRetryAt
   if (!cliAllowed) {
     entry.pending = false
-    setScreen(orca, terminalId, entry, streamText, 'host-stream')
+    // The raw stream is the unwrapped scrollback (often 80 columns). Don't put it
+    // back over a frame that already has the window's layout.
+    if (!hasRenderedFrame(entry)) setScreen(orca, terminalId, entry, streamText, 'host-stream')
     return
   }
 
@@ -3874,21 +3932,26 @@ async function doRefreshScreen(orca, terminalId, entry, hostHint, opts) {
     (entry.pending && now - entry.cliAt >= renderedFrameInterval(opts.priority))
   if (!due) return
 
-  // Show the stream right away on first paint; the rendered frame replaces it.
-  if (entry.text == null) setScreen(orca, terminalId, entry, streamText, 'host-stream')
+  if (entry.text == null) setScreen(orca, terminalId, entry, '… opening terminal', 'loading')
   entry.pending = false
   entry.cliAt = Date.now()
   const frame = await readScreenFromCli(terminalId, null, entry, isUrgentRead(entry, opts))
   entry.cliAt = Date.now()
   if (frame.ok && frame.text.trim()) {
     entry.cliFails = 0
-    setScreen(orca, terminalId, entry, frame.text, frame.source)
+    const source = frame.source && frame.source !== 'host-stream' ? frame.source : 'screen'
+    setScreen(orca, terminalId, entry, frame.text, source)
     return
   }
   if (frame.missing) cliDownUntil = Date.now() + CLI_DOWN_BACKOFF_MS
   entry.cliFails += 1
   entry.cliRetryAt = Date.now() + Math.min(60000, 4000 * 2 ** Math.min(entry.cliFails, 4))
-  setScreen(orca, terminalId, entry, streamText, 'host-stream')
+  if (!hasRenderedFrame(entry)) setScreen(orca, terminalId, entry, streamText, 'host-stream')
+}
+
+function hasRenderedFrame(entry) {
+  if (entry?.text == null) return false
+  return entry.source !== 'host-stream' && entry.source !== 'loading' && entry.source !== 'empty'
 }
 
 async function refreshScreenViaCli(orca, terminalId, entry, environment, opts, hostError) {
@@ -4288,17 +4351,19 @@ async function refreshChatScreen(orca, key, entry, target, opts) {
   const state = typeof read.state === 'string' ? read.state : null
   let text = formatChatTranscript(read, chatTitle, chatMeta?.followed ? chatTitle : null)
   text = appendUnseenReply(text, chatMeta)
-  const transcriptChanged = text !== entry.text || entry.state !== state
-  // agent read keeps the last committed turn. While that turn is still "working",
-  // the live terminal (tools, typed input) is what has actually moved.
-  if (state === 'working' && target.terminalId && !opts.fromTerminal && !transcriptChanged) {
+  const followLive =
+    target.terminalId &&
+    !opts.fromTerminal &&
+    (state === 'working' || entry.pending || (entry.followLiveUntil || 0) > Date.now())
+  // agent read keeps the last committed turn. Keystrokes and tool output show up
+  // on the PTY first. Fold that frame in, replacing the previous tail.
+  if (followLive) {
     const live = await readScreenFromCli(target.terminalId, environment, entry, true)
     const frame = live.ok ? live.text.trim() : ''
-    if (frame && !text.includes(frame.slice(0, 80))) {
-      text = `${text}\n\n— live terminal —\n${frame}`
-    }
+    if (frame) text = mergeLiveTerminal(text, frame)
   }
   const changed = setScreen(orca, key, entry, text, 'chat', state)
+  entry.pending = false
   entry.fails = 0
   entry.unchanged = changed ? 0 : entry.unchanged + 1
   if (changed) entry.changedAt = Date.now()
