@@ -1,6 +1,6 @@
 # AgentDeck
 
-Formerly OmniView. Cross-worktree **command center** for [Orca](https://github.com/stablyai/orca).
+Cross-worktree **command center** for [Orca](https://github.com/stablyai/orca).
 
 Orca’s native splits stay inside one worktree. AgentDeck mosaics up to **16** live terminals, agent chats, and bots from this computer **and every paired Orca server** into saved **sessions** you can switch between.
 
