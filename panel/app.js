@@ -9,6 +9,7 @@
 
 const COMPOSE_HISTORY_KEY = 'deck.composeHistory'
 const COMPOSE_UNSENT_KEY = 'deck.composeUnsent'
+const CREATE_PREFS_KEY = 'deck.createPrefs'
 const SCREEN_CACHE_MAX = 64
 
 function loadLocal(key, fallback) {
@@ -105,7 +106,20 @@ const el = {
   modalFieldWrap: document.getElementById('session-modal-field-wrap'),
   modalInput: document.getElementById('session-modal-input'),
   modalOk: document.getElementById('session-modal-ok'),
-  modalCancel: document.getElementById('session-modal-cancel')
+  modalCancel: document.getElementById('session-modal-cancel'),
+  createModal: document.getElementById('create-modal'),
+  createTitle: document.getElementById('create-modal-title'),
+  createBody: document.getElementById('create-modal-body'),
+  createWorkspace: document.getElementById('create-workspace'),
+  createAgentWrap: document.getElementById('create-agent-wrap'),
+  createAgent: document.getElementById('create-agent'),
+  createTitleWrap: document.getElementById('create-title-wrap'),
+  createTitleInput: document.getElementById('create-title-input'),
+  createPromptWrap: document.getElementById('create-prompt-wrap'),
+  createPrompt: document.getElementById('create-prompt'),
+  createError: document.getElementById('create-error'),
+  createOk: document.getElementById('create-ok'),
+  createCancel: document.getElementById('create-cancel')
 }
 
 boot()
@@ -242,6 +256,7 @@ function wireChrome() {
 
   wireSessionChrome()
   wireSessionModal()
+  wireCreateModal()
   wireZoomChrome()
 
   el.filter?.addEventListener('input', () => {
@@ -285,6 +300,10 @@ function wireChrome() {
 
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
+      if (el.createModal && !el.createModal.classList.contains('hidden')) {
+        closeCreateModal()
+        return
+      }
       if (!el.modal?.classList.contains('hidden')) {
         closeSessionModal(null)
         return
@@ -504,6 +523,198 @@ function closeSessionModal(value) {
   waiter?.resolve(value)
 }
 
+let createState = { paneId: null, kind: 'terminal', workspaces: [], agents: [], busy: false }
+
+function wireCreateModal() {
+  el.createCancel?.addEventListener('click', () => closeCreateModal())
+  el.createOk?.addEventListener('click', () => void submitCreateModal())
+  el.createModal?.addEventListener('click', (event) => {
+    if (event.target === el.createModal) closeCreateModal()
+  })
+  el.createWorkspace?.addEventListener('change', () => void loadCreateAgents())
+  el.createPrompt?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault()
+      void submitCreateModal()
+    }
+  })
+  el.createTitleInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      void submitCreateModal()
+    }
+  })
+}
+
+function closeCreateModal() {
+  el.createModal?.classList.add('hidden')
+}
+
+function showCreateError(message) {
+  if (!el.createError) return
+  el.createError.textContent = message || ''
+  el.createError.classList.toggle('hidden', !message)
+}
+
+function setCreateBusy(busy) {
+  createState.busy = busy
+  for (const node of [el.createOk, el.createCancel, el.createWorkspace, el.createAgent, el.createTitleInput, el.createPrompt]) {
+    if (node) node.disabled = busy
+  }
+  if (el.createOk) el.createOk.textContent = busy ? 'Working…' : createState.kind === 'agent' ? 'Start agent' : 'Create terminal'
+}
+
+function workspaceOptionLabel(workspace) {
+  return [workspace.name, workspace.branch, workspace.hostKind && workspace.hostKind !== 'local' ? workspace.hostLabel : null]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+function fillWorkspaceSelect(workspaces) {
+  const prefs = loadLocal(CREATE_PREFS_KEY, {})
+  const neighbor = [...(state.layout?.panes || [])]
+    .reverse()
+    .find((pane) => pane.binding?.workspaceId)?.binding.workspaceId
+  const preferred =
+    prefs.workspaceId && workspaces.some((workspace) => workspace.id === prefs.workspaceId)
+      ? prefs.workspaceId
+      : neighbor && workspaces.some((workspace) => workspace.id === neighbor)
+        ? neighbor
+        : (workspaces.find((workspace) => workspace.hostKind === 'local') || workspaces[0])?.id
+  if (!el.createWorkspace) return
+  el.createWorkspace.innerHTML = workspaces.length
+    ? workspaces
+        .map(
+          (workspace) =>
+            `<option value="${escapeAttr(workspace.id)}">${escapeHtml(workspaceOptionLabel(workspace))}</option>`
+        )
+        .join('')
+    : '<option value="">No workspaces</option>'
+  if (preferred) el.createWorkspace.value = preferred
+}
+
+async function openCreateModal(paneId, kind) {
+  if (!el.createModal || createState.busy) return
+  createState = { paneId, kind, workspaces: [], agents: [], busy: false }
+  if (el.createTitle) el.createTitle.textContent = kind === 'agent' ? 'New agent' : 'New terminal'
+  if (el.createBody) {
+    el.createBody.textContent =
+      kind === 'agent'
+        ? 'Starts a harness in a workspace you already have, then binds this pane to the chat or terminal Orca opens.'
+        : 'Opens a terminal in a workspace you already have and binds it to this pane.'
+  }
+  el.createAgentWrap?.classList.toggle('hidden', kind !== 'agent')
+  el.createPromptWrap?.classList.toggle('hidden', kind !== 'agent')
+  el.createTitleWrap?.classList.toggle('hidden', kind !== 'terminal')
+  showCreateError('')
+  if (el.createPrompt) el.createPrompt.value = ''
+  if (el.createTitleInput) el.createTitleInput.value = ''
+  setCreateBusy(false)
+  el.createModal.classList.remove('hidden')
+  setCreateBusy(true)
+  try {
+    const result = await request('deck.creationOptions', {})
+    createState.workspaces = result?.workspaces || []
+    fillWorkspaceSelect(createState.workspaces)
+    if (!createState.workspaces.length) {
+      showCreateError('Orca has no workspaces to put this in.')
+      return
+    }
+    if (kind === 'agent') await loadCreateAgents()
+  } catch (error) {
+    showCreateError(formatError(error))
+  } finally {
+    setCreateBusy(false)
+  }
+}
+
+async function loadCreateAgents() {
+  if (createState.kind !== 'agent' || !el.createAgent) return
+  const workspaceId = el.createWorkspace?.value
+  if (!workspaceId) return
+  setCreateBusy(true)
+  try {
+    const result = await request('deck.creationOptions', { workspaceId })
+    createState.agents = result?.agents || []
+    const prefs = loadLocal(CREATE_PREFS_KEY, {})
+    const preferred =
+      createState.agents.find((agent) => agent.id === prefs.agent)?.id ||
+      createState.agents.find((agent) => agent.default)?.id ||
+      createState.agents[0]?.id
+    el.createAgent.innerHTML = createState.agents.length
+      ? createState.agents
+          .map(
+            (agent) =>
+              `<option value="${escapeAttr(agent.id)}">${escapeHtml(agent.name || agent.id)}${
+                agent.default ? ' · default' : ''
+              }</option>`
+          )
+          .join('')
+      : '<option value="">No harnesses reported</option>'
+    if (preferred) el.createAgent.value = preferred
+    showCreateError(
+      !createState.agents.length && result?.agentsError ? result.agentsError : ''
+    )
+  } catch (error) {
+    showCreateError(formatError(error))
+  } finally {
+    setCreateBusy(false)
+  }
+}
+
+async function submitCreateModal() {
+  if (createState.busy) return
+  const workspaceId = el.createWorkspace?.value || ''
+  if (!workspaceId) {
+    showCreateError('Choose a workspace.')
+    return
+  }
+  const kind = createState.kind
+  const agent = kind === 'agent' ? el.createAgent?.value || '' : ''
+  if (kind === 'agent' && !agent) {
+    showCreateError('Choose a harness.')
+    return
+  }
+  setCreateBusy(true)
+  showCreateError('')
+  try {
+    await flushPersist()
+    const result = await request(
+      'deck.createInPane',
+      {
+        paneId: createState.paneId,
+        kind,
+        workspaceId,
+        ...(agent ? { agent } : {}),
+        ...(kind === 'agent' && el.createPrompt?.value ? { prompt: el.createPrompt.value } : {}),
+        ...(kind === 'terminal' && el.createTitleInput?.value ? { title: el.createTitleInput.value } : {})
+      },
+      70000
+    )
+    const prefs = loadLocal(CREATE_PREFS_KEY, {})
+    prefs.workspaceId = workspaceId
+    if (agent) prefs.agent = agent
+    saveLocal(CREATE_PREFS_KEY, prefs)
+    state.dirty = false
+    applySessionResult(result)
+    createState.busy = false
+    closeCreateModal()
+    render(true)
+    const key = screenKey(result?.surface)
+    void refreshScreens({ priority: key ? [key] : [] })
+    void refreshFleet(false)
+  } catch (error) {
+    const message = formatError(error)
+    if (el.createModal?.classList.contains('hidden')) {
+      state.error = message
+      updateStatus()
+    } else {
+      showCreateError(message)
+    }
+    setCreateBusy(false)
+  }
+}
+
 function applySnapshot(snapshot) {
   state.layout = snapshot.layout
   state.store = snapshot.store || null
@@ -545,11 +756,12 @@ function cloneLayout(layout) {
   return JSON.parse(JSON.stringify(layout))
 }
 
-/** What a pane reads: a terminal, a chat, or a bot (its Home Chat). Matches the worker's key. */
+/** What a pane reads: a terminal, a chat, a bot, or a bot group. Matches the worker's key. */
 function screenKey(binding) {
   if (!binding) return null
   // Prefer the enriched target so a late sessionId remounts the pane onto the transcript key.
   const target = screenTarget(binding)
+  if (target.groupId) return `group:${target.botOn || 'local'}:${target.groupId}`
   if (target.chatId) return `chat:${target.chatId}`
   if (target.sessionId) return `chat:${target.sessionId}`
   if (target.terminalId) return String(target.terminalId)
@@ -583,6 +795,9 @@ function screenTarget(binding) {
   if (sessionId) target.sessionId = String(sessionId)
   if (binding.botAddress) target.botAddress = String(binding.botAddress)
   if (binding.botOn) target.botOn = String(binding.botOn)
+  if (binding.groupId) target.groupId = String(binding.groupId)
+  if (binding.groupRevision) target.groupRevision = Number(binding.groupRevision)
+  if (binding.groupId && binding.workspaceId) target.workspaceId = String(binding.workspaceId)
   if (binding.hostId) target.hostId = String(binding.hostId)
   if (binding.kind) target.kind = String(binding.kind)
   if (binding.agent) target.agent = String(binding.agent)
@@ -605,6 +820,7 @@ const TRANSCRIPT_AGENTS = new Set([
 /** A conversation rather than a terminal: chat agent, transcript-backed session, or bot. */
 function isChatBinding(binding) {
   if (!binding) return false
+  if (binding.kind === 'group' && binding.groupId) return true
   if (binding.kind === 'bot' && binding.botAddress) return true
   if (binding.chatId && !binding.terminalId) return true
   if (binding.terminalId && binding.agent && !TRANSCRIPT_AGENTS.has(binding.agent)) return false
@@ -771,7 +987,9 @@ function markGridButtons() {
 function renderRail() {
   const q = state.filter
   const items = (state.catalog || []).filter((item) => {
-    if (state.kindFilter !== 'all' && item.kind !== state.kindFilter) return false
+    if (state.kindFilter === 'bot') {
+      if (item.kind !== 'bot' && item.kind !== 'group') return false
+    } else if (state.kindFilter !== 'all' && item.kind !== state.kindFilter) return false
     if (state.hostFilter === 'local' && item.hostKind && item.hostKind !== 'local') return false
     if (state.hostFilter === 'remote' && (!item.hostKind || item.hostKind === 'local')) return false
     if (!q) return true
@@ -814,7 +1032,7 @@ function renderRail() {
     }
     if (state.kindFilter === 'bot') {
       hints.push(
-        'No bots listed. They come from <code>orca bot list</code>; if the line above shows a CLI error, restart Orca so the plugin can find the <code>orca</code> command.'
+        'No bots or bot groups listed. Bots come from <code>orca bot list</code>. Groups on this computer are read from Orca’s database; groups on a paired server need <code>orca bot group list</code>.'
       )
     }
     if (!hints.length) {
@@ -851,7 +1069,7 @@ function renderFleetMeta() {
   const m = state.meta
   if (el.fleetMeta) {
     el.fleetMeta.textContent = m
-      ? `${m.agents || 0} agents · ${m.bots || 0} bots · ${m.terminals || 0} terms${
+      ? `${m.agents || 0} agents · ${m.bots || 0} bots · ${m.groups || 0} groups · ${m.terminals || 0} terms${
           m.stale ? ' · from last session, refreshing…' : ''
         }`
       : 'Fleet'
@@ -866,6 +1084,19 @@ function renderFleetMeta() {
           ? `${route.label}: ${route.surfaces} surfaces in ${route.ms} ms`
           : `${route.label}: ${route.error || 'did not answer'}`
       )}">${escapeHtml(route.label)} ${route.ok ? route.surfaces : '✗'}</span>`
+    )
+  }
+  if (cli?.groups?.note) {
+    parts.push(
+      `<span class="route bad" title="${escapeAttr(cli.groups.note)}">groups ${cli.groups.count || 0}</span>`
+    )
+  } else if (cli?.groups && cli.groups.ok) {
+    parts.push(
+      `<span class="route ok" title="Bot groups on this computer and paired servers">groups ${cli.groups.count || 0}</span>`
+    )
+  } else if (cli?.groups && !cli.groups.ok) {
+    parts.push(
+      `<span class="route bad" title="${escapeAttr(cli.groups.error || 'bot groups failed')}">groups ✗</span>`
     )
   }
   if (cli?.bots && !cli.bots.ok) {
@@ -896,13 +1127,14 @@ function renderFleetMeta() {
 function renderSurfaceCard(item) {
   if (!isBindableSurface(item)) return ''
   const agent = agentShortName(item.agent)
-  const sub = [agent, item.workspaceName, item.branch, item.taskTitle]
+  const sub = [agent, item.kind === 'group' ? null : item.workspaceName, item.branch, item.taskTitle]
     .filter(Boolean)
     .filter((part, i, arr) => arr.indexOf(part) === i)
     .join(' · ')
   const badge = surfaceBadge(item)
   const tags = []
-  if (!item.terminalId) tags.push('<span class="tag chat">chat</span>')
+  if (item.kind === 'group') tags.push('<span class="tag chat">group</span>')
+  else if (!item.terminalId) tags.push('<span class="tag chat">chat</span>')
   if (isRemoteSurface(item)) {
     tags.push(
       `<span class="tag remote" title="${escapeAttr(item.hostLabel || item.hostId)}">${escapeHtml(
@@ -914,7 +1146,9 @@ function renderSurfaceCard(item) {
     ? `<span class="badge state-${escapeAttr(item.agentState)}">${escapeHtml(item.agentState)}</span>`
     : ''
   return `<button class="surface" draggable="true" data-id="${escapeAttr(item.id)}" type="button" title="${escapeAttr(
-    `${item.label} · ${badge.title} · ${item.hostLabel || 'Local'}${item.terminalId ? '' : ' · chat'}`
+    `${item.label} · ${badge.title} · ${item.hostLabel || 'Local'}${
+      item.kind === 'group' ? ' · group' : item.terminalId ? '' : ' · chat'
+    }`
   )}">
     ${badgeHtml(badge)}
     <span class="surface-meta">
@@ -1050,6 +1284,10 @@ function botIconHtml(item) {
 
 /** @returns {{ glyph: string, className: string, title: string, icon: string | null }} */
 function surfaceBadge(item) {
+  if (item?.kind === 'group') {
+    const name = item.label || 'Group'
+    return { glyph: 'G', className: 'bot', title: `Group ${name}`, icon: null }
+  }
   if (item?.kind === 'bot') {
     const name = item.botAddress || item.label || 'Bot'
     return {
@@ -1092,7 +1330,13 @@ function paneIdentityText(binding) {
   if (!binding) return ''
   const parts = [
     agentShortName(binding.agent) ||
-      (binding.kind === 'bot' ? 'bot' : binding.kind === 'terminal' ? 'term' : binding.kind),
+      (binding.kind === 'bot'
+        ? 'bot'
+        : binding.kind === 'group'
+          ? 'group'
+          : binding.kind === 'terminal'
+            ? 'term'
+            : binding.kind),
     binding.kind === 'bot' && binding.botAddress && binding.botAddress !== binding.label
       ? binding.botAddress
       : null,
@@ -1222,7 +1466,11 @@ function renderPaneShell(pane) {
             : ''
         }
         <button class="icon-btn" type="button" data-action="focus" title="${
-          chat ? 'Open this chat in Orca' : 'Focus terminal (keep AgentDeck)'
+          binding.kind === 'group'
+            ? 'Open this group in Orca'
+            : chat
+              ? 'Open this chat in Orca'
+              : 'Focus terminal (keep AgentDeck)'
         }" ${live ? '' : 'disabled'}>↗</button>
         <button class="icon-btn" type="button" data-action="clear" title="Clear pane">×</button>
       </div>
@@ -1237,7 +1485,9 @@ function renderPaneShell(pane) {
                  chat
                    ? binding.kind === 'bot'
                      ? `${binding.botAddress || 'bot'} · chat`
-                     : `${agentShortName(harness) || 'agent'} · chat`
+                     : binding.kind === 'group'
+                       ? `${binding.label || 'group'} · group`
+                       : `${agentShortName(harness) || 'agent'} · chat`
                    : agentShortName(harness) || binding.kind
                )}${identity ? ` · ${escapeHtml(binding.workspaceName || binding.label || '')}` : ''}</span></div>
                <pre class="screen ${chat ? 'chat' : ''}" data-screen-key="${escapeAttr(key)}">${escapeHtml(
@@ -1246,16 +1496,20 @@ function renderPaneShell(pane) {
                <div class="pane-compose prompt-line">
                  <span class="prompt-glyph" aria-hidden="true">❯</span>
                  <input class="compose-input" placeholder="${escapeAttr(
-                   chat
-                     ? `message ${binding.kind === 'bot' ? binding.botAddress || 'the bot' : 'the agent'} — Enter sends`
-                     : 'prompt or /command — Enter sends into the live session'
+                   binding.kind === 'group'
+                     ? 'message the group — Enter sends'
+                     : chat
+                       ? `message ${binding.kind === 'bot' ? binding.botAddress || 'the bot' : 'the agent'} — Enter sends`
+                       : 'prompt or /command — Enter sends into the live session'
                  )}" value="${escapeAttr(state.composeUnsent[pane.id] || '')}" />
                  <button type="button" class="btn send-btn" data-action="send">Send</button>
                </div>
                <div class="harness-hint">${
-                 chat
-                   ? 'This is the conversation itself; a chat has no terminal. Messages are sent as you. ↗ opens it in Orca.'
-                   : 'Typed prompts and slash commands go to the real session. Native handoff / copy-context: ↗ or right-click.'
+                 binding.kind === 'group'
+                   ? 'Posts go to the group room. ↗ opens it in Orca.'
+                   : chat
+                     ? 'This is the conversation itself; a chat has no terminal. Messages are sent as you. ↗ opens it in Orca.'
+                     : 'Typed prompts and slash commands go to the real session. Native handoff / copy-context: ↗ or right-click.'
                }</div>
              </div>`
             : binding
@@ -1265,7 +1519,11 @@ function renderPaneShell(pane) {
                  </div>`
               : `<div class="empty">
                <strong>Drop a surface here</strong>
-               <span>Drag an agent, bot, or terminal from the rail. Use + to add panes one by one.</span>
+               <span>Drag an agent, bot, group, or terminal from the rail. Use + to add panes.</span>
+               <div class="empty-actions">
+                 <button type="button" class="btn" data-action="create-terminal">New terminal…</button>
+                 <button type="button" class="btn" data-action="create-agent">New agent…</button>
+               </div>
              </div>`
       }
     </div>
@@ -1281,6 +1539,8 @@ function renderStaleBody(pane, stale) {
       : 'Worktree / workspace closed'
     : binding?.chatId
       ? 'Chat closed'
+      : binding?.groupId
+      ? 'Group not in the roster'
       : binding?.botAddress
         ? 'Bot not in the roster'
         : 'Surface gone'
@@ -1364,6 +1624,15 @@ function wirePaneNode(node) {
       event.stopPropagation()
       void openInOrca(paneId, { openWorkspace: false })
     })
+
+  node.querySelector('[data-action="create-terminal"]')?.addEventListener('click', (event) => {
+    event.stopPropagation()
+    void openCreateModal(paneId, 'terminal')
+  })
+  node.querySelector('[data-action="create-agent"]')?.addEventListener('click', (event) => {
+    event.stopPropagation()
+    void openCreateModal(paneId, 'agent')
+  })
 
   node.querySelectorAll('[data-action="clear"]').forEach((button) => {
     button.addEventListener('click', (event) => {
@@ -2005,6 +2274,7 @@ function layoutSignature(layout) {
 function isBindableSurface(item) {
   if (!item) return false
   if (item.terminalId || item.chatId) return true
+  if (item.kind === 'group' && item.groupId) return true
   return item.kind === 'bot' && Boolean(item.botAddress)
 }
 
@@ -2127,6 +2397,9 @@ function bindSurfaceToPane(paneId, item) {
         taskTitle: item.taskTitle,
         botAddress: item.botAddress || null,
         botOn: item.botOn || null,
+        ...(item.groupId
+          ? { groupId: item.groupId, groupRevision: item.groupRevision || null }
+          : {}),
         stale: null
       },
       // Empty nickname → title follows live binding.label; identity line keeps agent/workspace.
@@ -2283,6 +2556,7 @@ async function onCtxMenuClick(event) {
         pane.binding.terminalId ? `terminalId: ${pane.binding.terminalId}` : null,
         pane.binding.chatId ? `chat: orca_session_id:${pane.binding.chatId}` : null,
         pane.binding.botAddress ? `bot: ${pane.binding.botAddress}` : null,
+        pane.binding.groupId ? `group: ${pane.binding.groupId}` : null,
         pane.binding.workspaceId ? `workspaceId: ${pane.binding.workspaceId}` : null,
         `host: ${pane.binding.hostLabel || pane.binding.hostId || 'local'}`
       ]
@@ -2481,9 +2755,11 @@ async function refreshScreens({ force = false, priority = [] } = {}) {
     const current = state.screens[key]
     if (current?.text && current.source !== 'loading') continue
     const tip = isChatBinding(binding)
-      ? binding.kind === 'bot'
-        ? `… looking up ${binding.botAddress || 'bot'} conversation`
-        : `… reading ${binding.agent || 'agent'} conversation`
+      ? binding.kind === 'group'
+        ? `… reading ${binding.label || 'group'}`
+        : binding.kind === 'bot'
+          ? `… looking up ${binding.botAddress || 'bot'} conversation`
+          : `… reading ${binding.agent || 'agent'} conversation`
       : `… reading ${binding.hostLabel || binding.hostId || 'terminal'}`
     if (!current || current.text !== tip) {
       state.screens[key] = {
@@ -2566,19 +2842,23 @@ function syncBindingsFromCatalog() {
   const panes = state.layout.panes.map((pane) => {
     const binding = pane.binding
     if (!binding) return pane
-    const match = binding.terminalId
-      ? state.catalog.find((c) => c.terminalId === binding.terminalId)
-      : binding.chatId
-        ? state.catalog.find((c) => c.chatId === binding.chatId)
-        : binding.botAddress
-          ? state.catalog.find(
-              (c) =>
-                !c.terminalId &&
-                !c.chatId &&
-                c.botAddress === binding.botAddress &&
-                (c.botOn || null) === (binding.botOn || null)
-            )
-          : null
+    const match = binding.groupId
+      ? state.catalog.find(
+          (c) => c.groupId === binding.groupId && (c.botOn || null) === (binding.botOn || null)
+        )
+      : binding.terminalId
+        ? state.catalog.find((c) => c.terminalId === binding.terminalId)
+        : binding.chatId
+          ? state.catalog.find((c) => c.chatId === binding.chatId)
+          : binding.botAddress
+            ? state.catalog.find(
+                (c) =>
+                  !c.terminalId &&
+                  !c.chatId &&
+                  c.botAddress === binding.botAddress &&
+                  (c.botOn || null) === (binding.botOn || null)
+              )
+            : null
     if (!match) return pane
     const matchedKind = match.kind === 'workspace' ? pane.binding.kind : match.kind
     const nextKind =
@@ -2586,7 +2866,8 @@ function syncBindingsFromCatalog() {
       (pane.binding.kind === 'terminal' ||
         matchedKind === 'bot' ||
         matchedKind === pane.binding.kind ||
-        (pane.binding.kind === 'agent' && matchedKind === 'agent'))
+        (pane.binding.kind === 'agent' && matchedKind === 'agent') ||
+        matchedKind === 'group')
         ? matchedKind
         : pane.binding.kind
     const nextBinding = {
@@ -2603,7 +2884,10 @@ function syncBindingsFromCatalog() {
       branch: match.branch,
       sessionId: match.sessionId || pane.binding.sessionId,
       chatId: match.chatId || pane.binding.chatId,
-      taskTitle: match.taskTitle,
+      taskTitle: match.taskTitle || pane.binding.taskTitle,
+      groupId: match.groupId || pane.binding.groupId,
+      groupRevision: match.groupRevision || pane.binding.groupRevision,
+      workspaceId: match.workspaceId || pane.binding.workspaceId,
       // Live match clears stale — keep title/color/binding otherwise.
       stale: { status: 'ok', reason: null, candidates: [] }
     }
@@ -2616,6 +2900,8 @@ function syncBindingsFromCatalog() {
       nextBinding.kind === pane.binding.kind &&
       nextBinding.sessionId === pane.binding.sessionId &&
       nextBinding.chatId === pane.binding.chatId &&
+      nextBinding.groupRevision === pane.binding.groupRevision &&
+      nextBinding.taskTitle === pane.binding.taskTitle &&
       pane.binding.stale?.status === 'ok'
     ) {
       return pane
