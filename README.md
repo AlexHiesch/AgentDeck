@@ -11,7 +11,7 @@ Orca’s native splits stay inside one worktree. AgentDeck mosaics up to **16** 
 In Orca → **Settings → Plugins → Install from URL**:
 
 ```text
-https://github.com/AlexHiesch/orca-omniview
+https://github.com/AlexHiesch/AgentDeck
 ```
 
 Or add the community catalog once (`https://github.com/stablyai/orca-community-plugins.git`, ref `main`), then search for **AgentDeck**.
@@ -70,8 +70,8 @@ Community plugins list automatically — no PR to `stablyai/orca-plugins`.
 
 1. Public GitHub repo with `orca-plugin.json` at the root (this one)
 2. Add the GitHub topic **`orca-plugin`**
-3. Push a version tag: `git tag v1.5.0 && git push origin v1.5.0`
-4. Check status: https://orca.dev/plugins/AlexHiesch/orca-omniview
+3. Push a version tag: `git tag v1.5.1 && git push origin v1.5.1`
+4. Check status: https://orca.dev/plugins/AlexHiesch/AgentDeck
 
 ## License
 

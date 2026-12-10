@@ -11,7 +11,7 @@ import { join } from 'node:path'
 const LAYOUT_KEY = 'deck.layout'
 const CATALOG_CACHE_KEY = 'deck.catalogCache'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.5.0'
+const PLUGIN_VERSION = '1.5.1'
 
 /** Agents whose terminal transcripts `orca agent read` can parse. Everyone else is a live terminal. */
 const TRANSCRIPT_AGENTS = new Set([
@@ -529,25 +529,13 @@ export default function activate(orca) {
         /* best effort */
       }
     }
+    const target = normalizeTarget(input)
     if (!terminalId) {
-      const target = normalizeTarget(input)
       if (!target) return { focused: false, openedWorkspace }
-      const environment = environmentForChat(target)
       if (target.botAddress) {
-        // Give the bot's chat its tab again and bring it forward in that Orca's window.
-        const chatId =
-          target.chatId ||
-          (await resolveBotHomeChat(target.botAddress, environment, { urgent: true })).chatId
-        if (chatId) {
-          const opened = await runOrca(
-            ['bot', 'chats', 'open', chatId, '--bot', target.botAddress, '--focus', '--json'],
-            { environment, timeoutMs: 10000 }
-          )
-          if (opened.ok) return { focused: true, openedWorkspace, via: 'cli' }
-          return { focused: false, reason: opened.error || 'could not open the chat', openedWorkspace }
-        }
-        return { focused: false, reason: 'this bot has no open chat', openedWorkspace }
+        return openBotInThisWindow(orca, target, openedWorkspace)
       }
+      const environment = environmentForChat(target)
       if (!environment && workspaceId && !openedWorkspace && orca.host.has('workspace.open')) {
         try {
           await orca.host.call('workspace.open', { workspaceId })
@@ -573,12 +561,21 @@ export default function activate(orca) {
         reason = error?.message || String(error)
       }
     }
-    // Paired-server terminals are revealed through the CLI.
+    // Paired-server terminals are revealed through the CLI, which asks this
+    // machine's window when the server does not confirm.
     const switched = await runOrca(['terminal', 'switch', '--terminal', terminalId, '--json'], {
       environment,
       timeoutMs: 8000
     })
-    if (switched.ok) return { focused: true, openedWorkspace, via: 'cli' }
+    const navigated = cliSaysFocused(switched.payload)
+    if (switched.ok && navigated !== false) return { focused: true, openedWorkspace, via: 'cli' }
+    // A remote bot's terminal often has nothing to show here. Open its chat instead.
+    if (target?.botAddress) {
+      const chat = await openBotInThisWindow(orca, target, openedWorkspace)
+      if (chat.focused) return chat
+      if (chat.reason) reason = chat.reason
+    }
+    if (navigated === false) reason = 'Orca did not switch the window to that terminal'
     return { focused: false, reason: switched.error || reason, openedWorkspace }
   })
 
@@ -3137,6 +3134,80 @@ function resolveCliEnvironment(...hints) {
 /** Where a chat or bot is answered from: a paired server, or null for this computer. */
 function environmentForChat(target) {
   return resolveCliEnvironment(target.hostId, target.botOn)
+}
+
+/** `bot chats open` / `terminal switch` JSON: did a window actually move? */
+function cliSaysFocused(payload) {
+  const root = unwrapCliPayload(payload)
+  if (!root || typeof root !== 'object') return null
+  if (typeof root.focused === 'boolean') return root.focused
+  if (root.focus && typeof root.focus.navigated === 'boolean') return root.focus.navigated
+  if (root.reveal && typeof root.reveal.navigated === 'boolean') return root.reveal.navigated
+  return null
+}
+
+function workspaceIdForSession(chatId) {
+  const id = String(chatId || '')
+  if (!id) return null
+  const row = [...(cliFleet.rows || []), ...(fleet.value?.catalog || [])].find(
+    (r) => r.workspaceId && (r.chatId === id || r.sessionId === id)
+  )
+  return row?.workspaceId ? String(row.workspaceId) : null
+}
+
+/**
+ * Open a bot's chat in the Orca window this plugin is running in.
+ * `bot chats open --environment` only publishes the tab on the paired server,
+ * and Orca refuses to move a paired device's window from that call. Follow it
+ * with a local workspace.open so this desktop switches to the bot's home.
+ */
+async function openBotInThisWindow(orca, target, openedWorkspace) {
+  const environment = environmentForChat(target)
+  const chatId =
+    target.chatId ||
+    (await resolveBotHomeChat(target.botAddress, environment, { urgent: true })).chatId
+  if (!chatId) return { focused: false, reason: 'this bot has no open chat', openedWorkspace }
+  const opened = await runOrca(
+    ['bot', 'chats', 'open', chatId, '--bot', target.botAddress, '--focus', '--json'],
+    { environment, timeoutMs: 10000 }
+  )
+  if (!opened.ok) {
+    return { focused: false, reason: opened.error || 'could not open the chat', openedWorkspace }
+  }
+  // This computer's own bot: the CLI talks to the desktop and --focus moves it.
+  if (!environment && cliSaysFocused(opened.payload) !== false) {
+    return { focused: true, openedWorkspace, via: 'cli' }
+  }
+  let workspaceId = workspaceIdForSession(chatId)
+  if (!workspaceId) {
+    const shown = await runOrca(['agent', 'show', String(chatId), '--json'], {
+      environment,
+      timeoutMs: 10000
+    })
+    if (shown.ok) {
+      const place = extractArray(shown.payload, ['places']).find((row) => row?.worktreeId)
+      if (place?.worktreeId) workspaceId = String(place.worktreeId)
+    }
+  }
+  if (workspaceId && orca.host.has('workspace.open')) {
+    try {
+      await orca.host.call('workspace.open', { workspaceId })
+      return { focused: true, openedWorkspace: true, via: 'workspace' }
+    } catch (error) {
+      return {
+        focused: false,
+        reason: error?.message || String(error),
+        openedWorkspace
+      }
+    }
+  }
+  return {
+    focused: false,
+    reason: environment
+      ? 'Opened the chat on the paired server, but this Orca window did not switch to it'
+      : 'could not find the workspace that holds this chat',
+    openedWorkspace
+  }
 }
 
 /** The paired-server environment a terminal lives on, or null for this runtime. */

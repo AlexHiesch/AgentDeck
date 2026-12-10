@@ -4,14 +4,14 @@
   "execution": "trusted-worker",
   "id": "agentdeck",
   "name": "AgentDeck",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Cross-worktree command center: mosaic up to 16 live agents, chats, bots, and terminals from this computer and paired Orca servers into saved AgentDeck sessions.",
   "author": {
     "name": "Alex Hiesch",
     "url": "https://github.com/AlexHiesch"
   },
-  "repository": "https://github.com/AlexHiesch/orca-omniview",
-  "homepage": "https://github.com/AlexHiesch/orca-omniview",
+  "repository": "https://github.com/AlexHiesch/AgentDeck",
+  "homepage": "https://github.com/AlexHiesch/AgentDeck",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.291"
