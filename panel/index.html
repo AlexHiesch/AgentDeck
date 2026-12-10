@@ -12,7 +12,7 @@
         <div class="brand">
           <span class="brand-mark">AgentDeck</span>
           <span class="brand-tag">#agentdeck</span>
-          <span id="plugin-version" class="brand-version" title="AgentDeck plugin v1.5.2">v1.5.2</span>
+          <span id="plugin-version" class="brand-version" title="AgentDeck plugin v1.5.3">v1.5.3</span>
         </div>
         <div class="toolbar">
           <div class="seg" title="Grow one pane at a time">
@@ -64,7 +64,7 @@
               id="filter"
               class="field"
               type="search"
-              placeholder="Filter agents, bots, hosts…"
+              placeholder="Filter agents, bots, groups, hosts…"
               autocomplete="off"
             />
             <div class="seg filters">
@@ -84,9 +84,10 @@
         <section class="stage">
           <div id="grid" class="grid" aria-label="AgentDeck panes"></div>
           <p class="hint">
+            An empty pane can start a terminal or an agent in a workspace you already have.
             Nickname the title freely — the muted line under it always shows
-            <em>agent · workspace</em> · icons are Orca's own harness marks and bot pictures · ❯ sends
-            into the live session or chat · ↗ / right-click for Orca handoff
+            <em>agent · workspace</em> · bot groups sit with Bots · ❯ sends
+            into the live session, chat, or group · ↗ / right-click for Orca handoff
           </p>
         </section>
       </div>
@@ -106,6 +107,34 @@
         <div class="modal-actions">
           <button id="session-modal-cancel" class="btn ghost" type="button">Cancel</button>
           <button id="session-modal-ok" class="btn primary" type="button">OK</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="create-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="create-modal-title">
+      <div class="modal-card create-card">
+        <h3 id="create-modal-title">New terminal</h3>
+        <p id="create-modal-body" class="modal-body"></p>
+        <label class="modal-field-wrap">
+          <span class="modal-label">Workspace</span>
+          <select id="create-workspace" class="field"></select>
+        </label>
+        <label id="create-agent-wrap" class="modal-field-wrap hidden">
+          <span class="modal-label">Harness</span>
+          <select id="create-agent" class="field"></select>
+        </label>
+        <label id="create-title-wrap" class="modal-field-wrap">
+          <span class="modal-label">Title, optional</span>
+          <input id="create-title-input" class="field" type="text" maxlength="80" autocomplete="off" />
+        </label>
+        <label id="create-prompt-wrap" class="modal-field-wrap hidden">
+          <span class="modal-label">First prompt, optional</span>
+          <textarea id="create-prompt" class="field" maxlength="8000" placeholder="Ask it to start on something"></textarea>
+        </label>
+        <p id="create-error" class="create-error hidden"></p>
+        <div class="modal-actions">
+          <button id="create-cancel" class="btn ghost" type="button">Cancel</button>
+          <button id="create-ok" class="btn primary" type="button">Create terminal</button>
         </div>
       </div>
     </div>

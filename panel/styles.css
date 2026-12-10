@@ -223,6 +223,37 @@ select {
   gap: 8px;
 }
 
+.create-card {
+  width: min(460px, 100%);
+}
+
+.create-card select,
+.create-card textarea,
+.create-card .field {
+  width: 100%;
+}
+
+.create-card textarea {
+  min-height: 88px;
+  resize: vertical;
+  font: inherit;
+}
+
+.create-error {
+  margin: 0;
+  color: var(--deck-warn);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+  margin-top: 4px;
+}
+
 .stale-dot {
   width: 7px;
   height: 7px;
