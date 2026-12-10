@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "agentdeck",
   "name": "AgentDeck",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "description": "Cross-worktree command center: mosaic up to 16 live agents, chats, bots, bot groups, and terminals from this computer and paired Orca servers into saved AgentDeck sessions.",
   "author": {
     "name": "Alex Hiesch",

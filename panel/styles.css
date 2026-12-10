@@ -409,7 +409,10 @@ select {
   margin-left: auto;
   color: var(--deck-muted);
   font-size: 11px;
-  white-space: nowrap;
+  line-height: 1.35;
+  text-align: right;
+  max-width: min(36rem, 48vw);
+  white-space: normal;
 }
 
 .status-pill.warn {
@@ -726,8 +729,17 @@ body.dense .pane-compose {
   color: color-mix(in srgb, var(--deck-danger) 75%, var(--deck-muted));
 }
 
-.pane.status-idle .run-status {
-  opacity: 0.55;
+.pane.status-idle .run-status,
+.pane.status-asleep .run-status {
+  opacity: 0.7;
+}
+
+.pane.status-asleep .run-dot {
+  background: var(--deck-muted);
+}
+
+.pane.status-asleep .run-text {
+  color: var(--deck-muted);
 }
 
 @keyframes run-breathe {
@@ -963,7 +975,30 @@ body.dense .pane-identity {
 .fleet-meta {
   color: var(--deck-muted);
   font-size: 10.5px;
-  line-height: 1.3;
+  line-height: 1.35;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.legend {
+  margin: 0;
+}
+
+.legend-counts {
+  margin: 0;
+  color: var(--deck-ink);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.legend-counts strong {
+  font-weight: 650;
+}
+
+.legend-dot {
+  margin: 0 0.3em;
+  color: var(--deck-muted);
 }
 
 .filters {
@@ -972,6 +1007,9 @@ body.dense .pane-identity {
 
 .filters button {
   flex: 1;
+  padding: 4px 6px;
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .pane-check {

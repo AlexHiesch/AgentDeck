@@ -12,7 +12,7 @@
         <div class="brand">
           <span class="brand-mark">AgentDeck</span>
           <span class="brand-tag">#agentdeck</span>
-          <span id="plugin-version" class="brand-version" title="AgentDeck plugin v1.5.3">v1.5.3</span>
+          <span id="plugin-version" class="brand-version" title="AgentDeck plugin v1.5.4">v1.5.4</span>
         </div>
         <div class="toolbar">
           <div class="seg" title="Grow one pane at a time">
@@ -34,9 +34,9 @@
             <button id="zoom-in" type="button" title="Larger layout + text">A+</button>
           </div>
           <button id="refresh" class="btn" type="button">Refresh fleet</button>
-          <label class="live-label" title="Auto-refresh catalog across local + remote">
+          <label class="live-label" title="Keep asking each computer for its agents, bots, and terminals">
             <input id="live-toggle" type="checkbox" checked />
-            Live
+            Auto-refresh
           </label>
         </div>
         <div id="status" class="status-pill">Loading…</div>
@@ -64,19 +64,23 @@
               id="filter"
               class="field"
               type="search"
-              placeholder="Filter agents, bots, groups, hosts…"
+              placeholder="Search name, workspace, or computer"
               autocomplete="off"
             />
+            <p class="legend">
+              Agents are harnesses. Bots includes groups. Terminals are shells.
+              Here is this computer. Paired is another Orca server.
+            </p>
             <div class="seg filters">
-              <button type="button" data-kind-filter="all" class="active">All</button>
-              <button type="button" data-kind-filter="agent">Agents</button>
-              <button type="button" data-kind-filter="bot">Bots</button>
-              <button type="button" data-kind-filter="terminal">Terms</button>
+              <button type="button" data-kind-filter="all" class="active" title="Agents, bots, groups, and terminals">All</button>
+              <button type="button" data-kind-filter="agent" title="Coding harnesses such as Claude or Codex">Agents</button>
+              <button type="button" data-kind-filter="bot" title="Named bots and bot groups">Bots</button>
+              <button type="button" data-kind-filter="terminal" title="Shells that are not running an agent">Terminals</button>
             </div>
             <div class="seg filters">
-              <button type="button" data-host-filter="all" class="active">Any host</button>
-              <button type="button" data-host-filter="local">Local</button>
-              <button type="button" data-host-filter="remote">Remote</button>
+              <button type="button" data-host-filter="all" class="active" title="This computer and every paired server">Everywhere</button>
+              <button type="button" data-host-filter="local" title="Surfaces on this computer, including SSH workspaces it owns">Here</button>
+              <button type="button" data-host-filter="remote" title="Surfaces on a paired Orca server">Paired</button>
             </div>
           </div>
           <div id="rail-list" class="rail-list"></div>
@@ -87,7 +91,7 @@
             An empty pane can start a terminal or an agent in a workspace you already have.
             Nickname the title freely — the muted line under it always shows
             <em>agent · workspace</em> · bot groups sit with Bots · ❯ sends
-            into the live session, chat, or group · ↗ / right-click for Orca handoff
+            into the live session, chat, or group · ↗ shows it in Orca only when it is already open · right-click Wake to reopen an asleep session
           </p>
         </section>
       </div>

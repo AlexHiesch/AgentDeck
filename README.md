@@ -31,7 +31,9 @@ Or add the community catalog once (`https://github.com/stablyai/orca-community-p
 - **Empty pane** — **New terminal…** opens a terminal in a workspace you already have (this computer or a paired server) and binds the pane. **New agent…** starts the harness you last used, with an optional first prompt, then binds the chat or terminal Orca opens. New workspaces stay in Orca.
 - **Multi-select** — click, shift-click, ⌘/Ctrl-click, or checkboxes → **Color selected**
 - **Compose** — ❯ prompt + Enter sends into the live terminal or chat. Unsent text and the per-pane history survive closing the panel.
-- **↗** — soft-focus the real terminal, or open the chat in Orca (keeps AgentDeck open)
+- **↗** — show a terminal or chat that is already open in Orca. It does not wake a session that has gone to sleep. Right-click **Wake in Orca** when you want that conversation open again. Asleep and paused sessions stay on the list so you can still read them.
+
+The fleet rail counts what you can drop on a pane (agents, bots, terminals). The chips under that are different: each computer’s number is how many sessions that Orca returned, and bots are not inside it. The line at the top right is the board: how many surfaces are on the list, how many panes are filled, the grid, whether auto-refresh is on, and when the list was updated.
 
 ### What a pane can show
 
@@ -76,7 +78,7 @@ Community plugins list automatically — no PR to `stablyai/orca-plugins`.
 
 1. Public GitHub repo with `orca-plugin.json` at the root (this one)
 2. Add the GitHub topic **`orca-plugin`**
-3. Push a version tag: `git tag v1.5.3 && git push origin v1.5.3`
+3. Push a version tag: `git tag v1.5.4 && git push origin v1.5.4`
 4. Check status: https://orca.dev/plugins/AlexHiesch/AgentDeck
 
 ## License
