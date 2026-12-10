@@ -3,15 +3,36 @@
  */
 
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, readdir, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {
+  agentSurface,
+  cleanAgentId,
+  cleanPrompt,
+  cleanTitle,
+  describeLaunch,
+  normalizeInstalledAgents,
+  terminalSurface,
+  worktreeSelector
+} from './create-surface.mjs'
+import {
+  findOrchestrationDb,
+  formatGroupTranscript,
+  groupAccessDenied,
+  groupCatalogRow,
+  isCliUnsupported,
+  readGroupDatabase
+} from './groups.mjs'
 
 const LAYOUT_KEY = 'deck.layout'
 const CATALOG_CACHE_KEY = 'deck.catalogCache'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.5.2'
+const PLUGIN_VERSION = '1.5.3'
+const CREATE_FRESH_MS = 20000
+const GROUP_LIST_UNSUPPORTED_MS = 10 * 60 * 1000
 
 /** Agents whose terminal transcripts `orca agent read` can parse. Everyone else is a live terminal. */
 const TRANSCRIPT_AGENTS = new Set([
@@ -532,6 +553,24 @@ export default function activate(orca) {
     const target = normalizeTarget(input)
     if (!terminalId) {
       if (!target) return { focused: false, openedWorkspace }
+      if (target.groupId) {
+        const groupWorkspace = workspaceId || target.workspaceId
+        if (groupWorkspace && orca.host.has('workspace.open')) {
+          try {
+            await orca.host.call('workspace.open', { workspaceId: groupWorkspace })
+            return { focused: true, openedWorkspace: true, via: 'workspace' }
+          } catch (error) {
+            return { focused: false, reason: error?.message || String(error), openedWorkspace }
+          }
+        }
+        return {
+          focused: false,
+          reason: environmentForChat(target)
+            ? 'Open this group in the Orca window on that server'
+            : 'This group has no workspace to open',
+          openedWorkspace
+        }
+      }
       if (target.botAddress) {
         return openBotInThisWindow(orca, target, openedWorkspace)
       }
@@ -588,16 +627,73 @@ export default function activate(orca) {
     return { opened: true }
   })
 
+  handle('deck.creationOptions', async (input) => {
+    await listCliRoutes(false).catch(() => null)
+    const workspaces = await listCreationWorkspaces(orca)
+    const workspaceId = input?.workspaceId ? String(input.workspaceId) : ''
+    const workspace = workspaces.find((item) => item.id === workspaceId) || null
+    if (!workspace) return { workspaces, agents: [], agentsError: null }
+    const listed = await listInstalledAgents(workspace)
+    return { workspaces, agents: listed.agents, agentsError: listed.error }
+  })
+
+  handle('deck.createInPane', async (input) => {
+    const kind = input?.kind === 'agent' ? 'agent' : 'terminal'
+    const paneId = String(input?.paneId || '')
+    const workspaceId = String(input?.workspaceId || '')
+    if (!paneId || !workspaceId) {
+      throw Object.assign(new Error('paneId and workspaceId required'), { code: 'invalid_params' })
+    }
+    await listCliRoutes(false).catch(() => null)
+    const workspaces = await listCreationWorkspaces(orca)
+    const workspace = workspaces.find((item) => item.id === workspaceId)
+    if (!workspace) {
+      throw Object.assign(new Error('Workspace is not on this Orca'), { code: 'invalid_params' })
+    }
+    const surface =
+      kind === 'agent'
+        ? await launchAgentInWorkspace(orca, workspace, {
+            agent: cleanAgentId(input?.agent),
+            prompt: cleanPrompt(input?.prompt)
+          })
+        : await createTerminalInWorkspace(orca, workspace, cleanTitle(input?.title))
+    const store = await loadStore(orca)
+    const session = getActiveSession(store)
+    const pane = session.panes.find((item) => item.id === paneId)
+    if (!pane) {
+      throw Object.assign(new Error('Pane not found'), { code: 'invalid_params' })
+    }
+    pane.binding = bindingFromSurface(surface)
+    pane.title = ''
+    session.updatedAt = Date.now()
+    await saveStore(orca, store)
+    fleet.at = 0
+    cliFleet.dueNow = true
+    void refreshCliFleet(orca).catch(() => false)
+    return { layout: activeLayoutView(store), store: publicStore(store), surface }
+  })
+
   handle('deck.send', async (input) => {
     const target = normalizeTarget(input)
     const text = String(input?.text ?? '')
     if (!target) {
-      throw Object.assign(new Error('terminalId, chatId or botAddress required'), {
+      throw Object.assign(new Error('terminalId, chatId, botAddress or groupId required'), {
         code: 'invalid_params'
       })
     }
     const resolved = resolveScreenTarget(target)
     const key = screenKeyOf(resolved)
+    if (resolved.groupId || resolved.kind === 'group') {
+      const sent = await sendToGroup(orca, resolved, text)
+      const entry = screenEntry(key)
+      entry.wantedAt = Date.now()
+      entry.pending = true
+      entry.nextAt = 0
+      entry.unchanged = 0
+      const preferCli = (await getSetting(orca, 'preferScreenCli')) !== false
+      setTimeout(() => void refreshScreen(orca, resolved, { preferCli, force: true }), 900)
+      return { accepted: true, screen: null, via: sent.via, key }
+    }
     // agent send only accepts chat sessions; terminal agents need the PTY / orchestration path.
     const asChat = Boolean(
       resolved.chatId || (resolved.botAddress && !resolved.terminalId) || resolved.kind === 'bot'
@@ -886,7 +982,7 @@ function activeLayoutView(store) {
 }
 
 function bindingFromSurface(surface) {
-  return {
+  const binding = {
     workspaceId: surface.workspaceId || '',
     terminalId: surface.terminalId || '',
     chatId: surface.chatId || null,
@@ -906,6 +1002,12 @@ function bindingFromSurface(surface) {
     botOn: surface.botOn || null,
     stale: null
   }
+  if (surface.groupId) {
+    binding.groupId = String(surface.groupId)
+    if (Number(surface.groupRevision) > 0) binding.groupRevision = Number(surface.groupRevision)
+  }
+  if (Number(surface.freshUntil) > Date.now()) binding.freshUntil = Number(surface.freshUntil)
+  return binding
 }
 
 /**
@@ -937,17 +1039,30 @@ function isRemoteBinding(binding) {
   return hostId.startsWith('runtime:') || binding.hostKind === 'runtime'
 }
 
-function reconcileBinding(binding, catalog, byTerminal, opts = {}) {
+export function reconcileBinding(binding, catalog, byTerminal, opts = {}) {
   if (!binding) return null
   const next = { ...binding, stale: null }
-  const ok = (hit) => ({
-    ...next,
-    ...bindingFromSurface(hit),
-    label: binding.label || hit.label,
-    stale: { status: 'ok', reason: null, candidates: [] }
-  })
+  const ok = (hit) => {
+    const merged = {
+      ...next,
+      ...bindingFromSurface(hit),
+      label: binding.label || hit.label,
+      stale: { status: 'ok', reason: null, candidates: [] }
+    }
+    delete merged.freshUntil
+    return merged
+  }
 
-  if (binding.terminalId) {
+  // A group can carry its hidden folder as workspaceId. Match the group before
+  // that folder is mistaken for a missing terminal.
+  if (binding.groupId) {
+    const sameGroup = catalog.filter((c) => c.kind === 'group' && c.groupId === binding.groupId)
+    const hit =
+      sameGroup.find((c) => (c.botOn || null) === (binding.botOn || null)) ||
+      sameGroup.find((c) => c.hostId === binding.hostId) ||
+      (binding.botOn ? null : sameGroup[0])
+    if (hit) return ok(hit)
+  } else if (binding.terminalId) {
     const hit = byTerminal.get(String(binding.terminalId))
     if (hit) return ok(hit)
   } else if (binding.chatId) {
@@ -965,9 +1080,38 @@ function reconcileBinding(binding, catalog, byTerminal, opts = {}) {
     if (hit) return ok(hit)
   }
 
+  // Just created: the next catalog scan has not seen it yet. Leave the binding alone.
+  if (Number(binding.freshUntil) > Date.now()) {
+    return { ...next, freshUntil: Number(binding.freshUntil) }
+  }
+
   // Rows that only the CLI tier can supply are not "gone" just because it has not run yet.
-  const cliOnly = !binding.terminalId || isRemoteBinding(binding) || binding.kind === 'bot'
+  const cliOnly =
+    Boolean(binding.groupId) ||
+    binding.kind === 'group' ||
+    binding.kind === 'bot' ||
+    !binding.terminalId ||
+    isRemoteBinding(binding)
   if (opts.partial && cliOnly) return binding
+
+  if (binding.groupId) {
+    return {
+      ...next,
+      stale: {
+        status: 'missing-workspace',
+        reason: `Group ${binding.label || binding.groupId} is not in the roster right now. Binding is kept so it can reconnect.`,
+        candidates: catalog
+          .filter((c) => c.kind === 'group')
+          .slice(0, 8)
+          .map((c) => ({
+            id: c.id,
+            terminalId: c.terminalId,
+            label: c.label,
+            kind: c.kind
+          }))
+      }
+    }
+  }
 
   if (!binding.terminalId && binding.chatId) {
     const sameWorkspaceChats = binding.workspaceId
@@ -1153,7 +1297,7 @@ function normalizeSession(raw, fallbackName = 'Session') {
   }
 }
 
-function normalizePane(pane, index = 0) {
+export function normalizePane(pane, index = 0) {
   if (!pane || typeof pane !== 'object') return null
   let binding = null
   if (pane.binding && typeof pane.binding === 'object') {
@@ -1161,7 +1305,7 @@ function normalizePane(pane, index = 0) {
       workspaceId: String(pane.binding.workspaceId || ''),
       terminalId: String(pane.binding.terminalId || ''),
       chatId: pane.binding.chatId ? String(pane.binding.chatId) : null,
-      kind: ['terminal', 'agent', 'bot'].includes(pane.binding.kind)
+      kind: ['terminal', 'agent', 'bot', 'group'].includes(pane.binding.kind)
         ? pane.binding.kind
         : 'terminal',
       label: String(pane.binding.label || pane.binding.terminalId || pane.binding.workspaceId || 'Surface'),
@@ -1179,8 +1323,23 @@ function normalizePane(pane, index = 0) {
       botOn: pane.binding.botOn ? String(pane.binding.botOn) : null,
       stale: pane.binding.stale && typeof pane.binding.stale === 'object' ? pane.binding.stale : null
     }
+    if (pane.binding.groupId) {
+      binding.groupId = String(pane.binding.groupId)
+      if (Number(pane.binding.groupRevision) > 0) {
+        binding.groupRevision = Number(pane.binding.groupRevision)
+      }
+    }
+    if (Number(pane.binding.freshUntil) > Date.now()) {
+      binding.freshUntil = Number(pane.binding.freshUntil)
+    }
     // Keep orphaned bindings (closed worktrees) so sessions can reconnect later.
-    if (!binding.workspaceId && !binding.terminalId && !binding.chatId && !binding.botAddress) {
+    if (
+      !binding.workspaceId &&
+      !binding.terminalId &&
+      !binding.chatId &&
+      !binding.botAddress &&
+      !binding.groupId
+    ) {
       binding = null
     }
   }
@@ -1727,12 +1886,13 @@ async function buildHostTier(orca) {
   }
 }
 
-/** A catalog row is bindable with a terminal, as a chat, or as a bot reached by address. */
+/** A catalog row is bindable with a terminal, as a chat, as a bot, or as a bot group. */
 function isBindableRow(row) {
   return (
     Boolean(row.terminalId) ||
     Boolean(row.chatId) ||
-    (row.kind === 'bot' && Boolean(row.botAddress))
+    (row.kind === 'bot' && Boolean(row.botAddress)) ||
+    (row.kind === 'group' && Boolean(row.groupId))
   )
 }
 
@@ -1785,6 +1945,10 @@ function composeCatalog(orca, host) {
   for (const name of diag.bots?.unreachable || []) {
     warnings.push(`Bots on ${name} are unreachable`)
   }
+  if (diag.groups?.note) warnings.push(diag.groups.note)
+  else if (diag.groups && !diag.groups.ok && diag.groups.error) {
+    warnings.push(`bot groups: ${diag.groups.error}`)
+  }
 
   const remoteSurfaces = bindable.filter((c) => c.hostKind && c.hostKind !== 'local').length
   const remoteRoutes = (diag.routes || []).filter((r) => r.key !== 'local').length
@@ -1804,6 +1968,7 @@ function composeCatalog(orca, host) {
       hosts: [...new Set(bindable.map((c) => c.hostLabel).filter(Boolean))],
       agents: bindable.filter((c) => c.kind === 'agent').length,
       bots: bindable.filter((c) => c.kind === 'bot').length,
+      groups: bindable.filter((c) => c.kind === 'group').length,
       terminals: bindable.filter((c) => c.kind === 'terminal').length,
       workspaces: host.workspaces,
       scannedWorkspaces: host.scanned,
@@ -1815,6 +1980,7 @@ function composeCatalog(orca, host) {
         scanning: Boolean(cliFleet.inflight),
         routes: diag.routes || [],
         bots: diag.bots || null,
+        groups: diag.groups || null,
         callsPerMinute: cliCallsPerMinute()
       },
       cliOk: diag.ok,
@@ -1861,7 +2027,7 @@ const cliFleet = {
   routes: { list: [LOCAL_ROUTE], at: 0, error: null },
   /** `local:<bot name>` → the picture its owner gave it. */
   botAvatars: {},
-  diag: { ok: null, error: null, ms: 0, routes: [], bots: null }
+  diag: { ok: null, error: null, ms: 0, routes: [], bots: null, groups: null }
 }
 
 /** @returns {Promise<boolean>} whether the CLI rows changed */
@@ -1876,6 +2042,7 @@ function refreshCliFleet(orca, { force = false } = {}) {
       Promise.all(routes.map((route) => scanCliRoute(route, force))),
       scanCliBots(routes)
     ])
+    const groups = await scanCliGroups(routes, bots.rows || [])
 
     /** @type {object[]} */
     const rows = []
@@ -1917,14 +2084,21 @@ function refreshCliFleet(orca, { force = false } = {}) {
       keepPrevious('bots')
     }
 
+    if (groups.ok) {
+      cliFleet.fails.delete('groups')
+      rows.push(...groups.rows)
+    } else {
+      keepPrevious('groups')
+    }
+
     const localScan = scans.find((s) => s.route.key === 'local')
     cliFleet.botAvatars = await loadLocalBotAvatars(localScan?.botHomes || []).catch((error) => {
       orca.log(`bot avatars failed: ${error?.message || error}`)
       return cliFleet.botAvatars
     })
 
-    const anyOk = scans.some((s) => s.ok) || bots.ok
-    const missing = scans.every((s) => s.missing) && bots.missing
+    const anyOk = scans.some((s) => s.ok) || bots.ok || groups.ok
+    const missing = scans.every((s) => s.missing) && bots.missing && groups.missing
     cliFleet.rows = rows
     cliFleet.at = Date.now()
     cliFleet.dueNow = false
@@ -1934,7 +2108,7 @@ function refreshCliFleet(orca, { force = false } = {}) {
         ? cliFleet.routes.error
         : missing
           ? '`orca` was not found on the plugin worker PATH'
-          : scans[0]?.error || bots.error || 'no CLI call succeeded',
+          : scans[0]?.error || bots.error || groups.error || 'no CLI call succeeded',
       ms: Date.now() - started,
       routes: routeDiag,
       bots: {
@@ -1942,6 +2116,13 @@ function refreshCliFleet(orca, { force = false } = {}) {
         error: bots.error || null,
         count: bots.rows.length,
         unreachable: bots.unreachable || []
+      },
+      groups: {
+        ok: groups.ok,
+        error: groups.error || null,
+        count: groups.ok ? groups.rows.length : 0,
+        note: groups.note || null,
+        unsupported: Boolean(groups.unsupported)
       }
     }
     return JSON.stringify(rows) !== before
@@ -2345,6 +2526,276 @@ async function scanCliBots(routes) {
     })
   }
   return { ok: true, error: null, rows, unreachable }
+}
+
+const groupListState = {
+  unsupportedUntil: 0,
+  /** environment id → unix ms; a refused or missing read is not retried every poll. */
+  readBlockedUntil: new Map()
+}
+
+/**
+ * Groups are not in `orca bot list`. Ask `orca bot group list` on this computer
+ * and each paired server. When that command is missing, groups on this computer
+ * are read from Orca's database. Remote groups are not in that file.
+ */
+async function scanCliGroups(routes, botRows) {
+  const names = new Map()
+  for (const bot of botRows || []) {
+    const address = bot?.botAddress ? String(bot.botAddress) : ''
+    if (address) names.set(address.toLowerCase(), address)
+  }
+  const now = Date.now()
+  /** @type {object[]} */
+  const cliRows = []
+  /** @type {string[]} */
+  const remoteGaps = []
+  let unsupported = now < groupListState.unsupportedUntil
+  let cliError = null
+  let missing = false
+
+  if (!unsupported) {
+    const local = routes.find((route) => route.key === 'local') || LOCAL_ROUTE
+    const first = await listGroupsViaCli(local, names)
+    if (first.missing) {
+      missing = true
+      cliError = first.error
+    } else if (first.unsupported) {
+      groupListState.unsupportedUntil = now + GROUP_LIST_UNSUPPORTED_MS
+      unsupported = true
+    } else if (!first.ok) {
+      cliError = first.error
+    } else {
+      cliRows.push(...first.rows)
+      const remoteScans = await Promise.all(
+        routes.filter((route) => route.key !== 'local').map((route) => listGroupsViaCli(route, names))
+      )
+      for (const scan of remoteScans) {
+        if (scan.ok) cliRows.push(...scan.rows)
+        else remoteGaps.push(scan.route.label || scan.route.key)
+      }
+    }
+  }
+
+  const sqlite = await readLocalGroupRows(names)
+  /** @type {Map<string, object>} */
+  const byId = new Map()
+  for (const row of cliRows) byId.set(row.id, row)
+  for (const row of sqlite.rows) {
+    const existing = byId.get(row.id)
+    if (!existing) {
+      byId.set(row.id, row)
+      continue
+    }
+    if (!existing.groupRevision && row.groupRevision) existing.groupRevision = row.groupRevision
+    if (!existing.workspaceId && row.workspaceId) existing.workspaceId = row.workspaceId
+    if (!existing.title && row.title) existing.title = row.title
+    if (row.taskTitle && row.taskTitle.length > String(existing.taskTitle || '').length) {
+      existing.taskTitle = row.taskTitle
+    }
+  }
+
+  const remoteRoutes = routes.some((route) => route.key !== 'local')
+  const note =
+    unsupported && remoteRoutes
+      ? 'Paired servers’ bot groups need `orca bot group list`, which this Orca does not have yet. Groups on this computer are still listed.'
+      : remoteGaps.length
+        ? `Bot groups on ${remoteGaps.slice(0, 3).join(', ')} did not list.`
+        : null
+
+  if ((missing || cliError) && !sqlite.ok && cliRows.length === 0) {
+    return {
+      ok: false,
+      missing,
+      unsupported,
+      error: cliError || sqlite.error || 'bot group list failed',
+      rows: [],
+      note
+    }
+  }
+  if (!sqlite.ok && unsupported && cliRows.length === 0) {
+    return { ok: false, missing: false, unsupported, error: sqlite.error, rows: [], note }
+  }
+  return {
+    ok: true,
+    missing: false,
+    unsupported,
+    error: null,
+    rows: [...byId.values()],
+    note
+  }
+}
+
+async function listGroupsViaCli(route, names) {
+  const result = await runOrca(['bot', 'group', 'list', '--json'], {
+    environment: route.environment,
+    timeoutMs: 12000,
+    lane: fleetCliLane
+  })
+  if (!result.ok) {
+    return {
+      ok: false,
+      missing: Boolean(result.missing),
+      unsupported: !result.missing && isCliUnsupported(result.error),
+      error: result.error,
+      route,
+      rows: []
+    }
+  }
+  const rows = extractArray(result.payload, ['groups'])
+    .map((group) => decorateGroupRow(route, groupCatalogRow(route, group, names)))
+    .filter(Boolean)
+  return { ok: true, route, rows }
+}
+
+async function readLocalGroupRows(names) {
+  const dbPath = findOrchestrationDb()
+  if (!dbPath) return { ok: true, rows: [] }
+  try {
+    const data = await readGroupDatabase(dbPath, null)
+    const rows = []
+    for (const group of data.groups || []) {
+      if (data.latest?.[group.id] && !group.latest) group.latest = data.latest[group.id]
+      const row = decorateGroupRow(LOCAL_ROUTE, groupCatalogRow(LOCAL_ROUTE, group, names))
+      if (row) rows.push(row)
+    }
+    return { ok: true, rows }
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error), rows: [] }
+  }
+}
+
+function decorateGroupRow(route, row) {
+  if (!row) return null
+  const host = hostMeta(row.hostId)
+  row.hostId = host.hostId
+  row.hostKind = host.hostKind
+  if (route.key === 'local') row.hostLabel = host.hostLabel
+  return row
+}
+
+async function listCreationWorkspaces(orca) {
+  const listed = await orca.host.call('workspace.list', {})
+  const workspaces = Array.isArray(listed?.workspaces) ? listed.workspaces : []
+  return workspaces
+    .filter((workspace) => workspace?.id)
+    .map((workspace) => {
+      const host = hostMeta(workspace.hostId)
+      return {
+        id: String(workspace.id),
+        name: workspace.name || String(workspace.id),
+        branch: workspace.branch || null,
+        projectName: workspace.project || null,
+        hostId: host.hostId,
+        hostKind: host.hostKind,
+        hostLabel: host.hostLabel,
+        kind: workspace.kind || null
+      }
+    })
+    .sort((a, b) => {
+      if (a.hostKind !== b.hostKind) return a.hostKind === 'local' ? -1 : 1
+      const host = String(a.hostLabel).localeCompare(String(b.hostLabel))
+      if (host) return host
+      return String(a.name).localeCompare(String(b.name))
+    })
+}
+
+async function listInstalledAgents(workspace) {
+  const environment = environmentFromHost(workspace.hostId)
+  const args = ['agent', 'installed', '--json']
+  if (workspace.id) args.push('--worktree', worktreeSelector(workspace.id))
+  const result = await runOrca(args, { environment, timeoutMs: 15000 })
+  if (!result.ok) return { agents: [], error: result.error || 'could not list harnesses' }
+  return { agents: normalizeInstalledAgents(result.payload), error: null }
+}
+
+async function createTerminalInWorkspace(orca, workspace, title) {
+  const environment = environmentFromHost(workspace.hostId)
+  /** @type {string | null} */
+  let hostError = null
+  if (!environment && orca.host.has('terminal.create')) {
+    try {
+      const result = await orca.host.call('terminal.create', {
+        workspaceId: workspace.id,
+        ...(title ? { title } : {})
+      })
+      const terminalId = result?.terminalId || result?.id
+      if (terminalId) {
+        const surface = terminalSurface(workspace, terminalId, title)
+        surface.freshUntil = Date.now() + CREATE_FRESH_MS
+        return surface
+      }
+      hostError = 'terminal.create returned no terminal'
+    } catch (error) {
+      hostError = error?.message || String(error)
+      if (!isHostMethodMissing(error)) {
+        /* The CLI can still create it when the in-process call is refused. */
+      }
+    }
+  }
+  const args = ['terminal', 'create', '--worktree', worktreeSelector(workspace.id), '--json']
+  if (title) args.push('--title', title)
+  const created = await runOrca(args, { environment, timeoutMs: 20000 })
+  const described = created.ok ? describeLaunch(created.payload) : null
+  const terminalId = described?.terminalId
+  if (!created.ok || !terminalId) {
+    const detail = [hostError, created.error || described?.detail || 'terminal create failed']
+      .filter(Boolean)
+      .join(' · ')
+    throw Object.assign(new Error(`Could not create a terminal (${detail})`), { code: 'action_failed' })
+  }
+  const surface = terminalSurface(workspace, terminalId, title)
+  surface.freshUntil = Date.now() + CREATE_FRESH_MS
+  return surface
+}
+
+async function launchAgentInWorkspace(orca, workspace, { agent, prompt }) {
+  if (!agent) {
+    throw Object.assign(new Error('Choose a harness'), { code: 'invalid_params' })
+  }
+  const environment = environmentFromHost(workspace.hostId)
+  const args = [
+    'agent',
+    'launch',
+    '--agent',
+    agent,
+    '--worktree',
+    worktreeSelector(workspace.id),
+    '--json'
+  ]
+  if (prompt) args.push(`--prompt=${prompt}`)
+  const launched = await runOrca(args, { environment, timeoutMs: 60000 })
+  let launch = launched.ok ? describeLaunch(launched.payload) : null
+  /** @type {string | null} */
+  let cliError = launched.ok ? null : launched.error || 'agent launch failed'
+  if ((!launch?.terminalId && !launch?.chatId) && !environment && orca.host.has('agent.launch')) {
+    try {
+      const result = await orca.host.call('agent.launch', {
+        workspaceId: workspace.id,
+        agent,
+        ...(prompt ? { prompt } : {})
+      })
+      const terminalId = result?.terminalId || result?.id
+      if (terminalId) launch = { terminalId: String(terminalId), chatId: null, outcomeKind: 'terminal', detail: null }
+    } catch (error) {
+      if (!cliError || isHostMethodMissing(error)) cliError = error?.message || String(error)
+    }
+  }
+  if (!launch?.terminalId && !launch?.chatId) {
+    throw Object.assign(
+      new Error(`Could not start ${agent} (${cliError || launch?.detail || 'no terminal or chat came back'})`),
+      { code: 'action_failed' }
+    )
+  }
+  const surface = agentSurface(workspace, agent, prompt, launch)
+  surface.freshUntil = Date.now() + CREATE_FRESH_MS
+  return surface
+}
+
+function isHostMethodMissing(error) {
+  return /not_permitted|unknown_method|method_not_found|not permitted/i.test(
+    `${error?.code || ''} ${error?.message || error}`
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -3034,6 +3485,8 @@ function screenPayload(entry) {
 
 /** Same key the panel computes for a binding. */
 function screenKeyOf(target) {
+  // A group room is not the hidden folder's terminal, and not a member's chat.
+  if (target?.groupId) return `group:${target.botOn || 'local'}:${target.groupId}`
   // Prefer a session transcript key when we have one: agent read works for chats and
   // for named terminal agents, and does not need a live PTY on a sleepy remote.
   if (target?.chatId) return `chat:${target.chatId}`
@@ -3055,6 +3508,9 @@ function normalizeTarget(raw) {
       : null,
     botAddress: raw.botAddress ? String(raw.botAddress).replace(/^bot:/, '') : null,
     botOn: raw.botOn ? String(raw.botOn) : null,
+    groupId: raw.groupId ? String(raw.groupId) : null,
+    groupRevision: Number(raw.groupRevision) > 0 ? Number(raw.groupRevision) : null,
+    workspaceId: raw.workspaceId ? String(raw.workspaceId) : null,
     hostId: raw.hostId ? String(raw.hostId) : null,
     kind: raw.kind ? String(raw.kind) : null,
     agent: raw.agent ? String(raw.agent) : null
@@ -3066,6 +3522,9 @@ function fleetRowForTarget(target) {
   if (!target) return null
   return [...(cliFleet.rows || []), ...(fleet.value?.catalog || [])].find(
     (r) =>
+      (target.groupId &&
+        r.groupId === target.groupId &&
+        (r.botOn || null) === (target.botOn || null)) ||
       (target.terminalId && r.terminalId === target.terminalId) ||
       (target.sessionId && (r.sessionId === target.sessionId || r.chatId === target.sessionId)) ||
       (target.chatId && (r.chatId === target.chatId || r.sessionId === target.chatId))
@@ -3082,7 +3541,12 @@ function resolveScreenTarget(target) {
     terminalId: target.terminalId || row.terminalId || null,
     sessionId: target.sessionId || (!target.chatId && row.sessionId ? String(row.sessionId) : target.sessionId),
     kind: target.kind || row.kind || null,
-    agent: target.agent || row.agent || null
+    agent: target.agent || row.agent || null,
+    groupId: target.groupId || row.groupId || null,
+    groupRevision: target.groupRevision || row.groupRevision || null,
+    workspaceId: target.workspaceId || row.workspaceId || null,
+    botOn: target.botOn || row.botOn || null,
+    hostId: target.hostId || row.hostId || null
   }
 }
 
@@ -3237,6 +3701,7 @@ function renderedFrameInterval(priority) {
  */
 function screenAliasesFor(target, key) {
   const aliases = new Set([key].filter(Boolean))
+  if (target?.groupId) aliases.add(`group:${target.botOn || 'local'}:${target.groupId}`)
   if (target?.terminalId) aliases.add(String(target.terminalId))
   if (target?.chatId) aliases.add(`chat:${target.chatId}`)
   if (target?.sessionId) aliases.add(`chat:${target.sessionId}`)
@@ -3259,10 +3724,13 @@ function refreshScreen(orca, target, opts = {}) {
   // Chats and transcript-backed agents use `agent read`. Pi and a missing
   // transcript fall through to the live terminal; that is the screen Orca can show.
   const sessionChatId = resolved.chatId || resolved.sessionId || null
+  const isGroup = Boolean(resolved.groupId || resolved.kind === 'group')
   const isBot = Boolean(resolved.botAddress && !resolved.terminalId)
   const isAgentKind = resolved.kind === 'agent' || resolved.kind === 'bot'
-  const useAgentRead = !wantsTerminalScreen(resolved) && Boolean(sessionChatId || isBot)
-  const work = useAgentRead
+  const useAgentRead = !isGroup && !wantsTerminalScreen(resolved) && Boolean(sessionChatId || isBot)
+  const work = isGroup
+    ? refreshGroupScreen(orca, key, entry, resolved, opts)
+    : useAgentRead
     ? refreshChatScreen(orca, key, entry, { ...resolved, chatId: sessionChatId || resolved.chatId }, opts)
     : isAgentKind && !resolved.terminalId
       ? refreshAgentTerminalScreen(orca, key, entry, resolved, opts)
@@ -3934,6 +4402,147 @@ function formatChatTranscript(read, chatTitle, followedTitle) {
   if (!entries.length) blocks.push(`${chatTitle || 'Chat'} — no messages yet. Type below to start.`)
   if (read?.state === 'working') blocks.push('● working…')
   return blocks.join('\n\n')
+}
+
+async function refreshGroupScreen(orca, key, entry, target, opts) {
+  const now = Date.now()
+  if (!opts.force && entry.text != null && entry.source !== 'loading' && now < entry.nextAt) return
+  const environment = environmentForChat(target)
+  const row = fleetRowForTarget(target)
+  const name = row?.label || target.groupId
+  if (entry.text == null || entry.source === 'loading') {
+    const where = environment ? ` on ${hostLabels.get(`runtime:${environment}`) || environment}` : ''
+    setScreen(orca, key, entry, `… reading ${name}${where}`, 'loading')
+  }
+  if (!environment) {
+    const dbPath = findOrchestrationDb()
+    if (!dbPath) {
+      setScreen(
+        orca,
+        key,
+        entry,
+        `// Orca’s group database is not on this computer\n// ${name}`,
+        'empty'
+      )
+      entry.nextAt = Date.now() + 15000
+      return
+    }
+    try {
+      const data = await readGroupDatabase(dbPath, target.groupId)
+      const formatted = formatGroupTranscript(data.messages, { name })
+      const changed = setScreen(orca, key, entry, formatted.text, 'group', formatted.state)
+      entry.fails = 0
+      if (changed) entry.changedAt = Date.now()
+      entry.nextAt = Date.now() + (formatted.state === 'working' || opts.priority ? 1000 : 4000)
+    } catch (error) {
+      entry.fails += 1
+      if (entry.text == null || entry.source === 'loading' || entry.source === 'empty') {
+        setScreen(orca, key, entry, `// cannot read this group\n// ${error?.message || error}`, 'empty')
+      }
+      entry.nextAt = Date.now() + 8000
+    }
+    return
+  }
+
+  const blockedUntil = groupListState.readBlockedUntil.get(environment) || 0
+  if (now < blockedUntil) {
+    paintRemoteGroupPlaceholder(orca, key, entry, target, environment, row)
+    return
+  }
+  const result = await runOrca(['bot', 'group', 'read', '--group', target.groupId, '--json'], {
+    environment,
+    timeoutMs: 15000,
+    lane: screenCliLane,
+    urgent: Boolean(opts.force || opts.priority)
+  })
+  const messages = result.ok ? extractArray(result.payload, ['messages']) : []
+  if (result.ok && messages.length) {
+    const formatted = formatGroupTranscript(messages, { name })
+    const changed = setScreen(orca, key, entry, formatted.text, 'group', formatted.state)
+    entry.fails = 0
+    if (changed) entry.changedAt = Date.now()
+    entry.nextAt = Date.now() + (formatted.state === 'working' || opts.priority ? 1000 : 4000)
+    return
+  }
+  if (!result.ok && (isCliUnsupported(result.error) || groupAccessDenied(result.error) || result.missing)) {
+    groupListState.readBlockedUntil.set(environment, Date.now() + GROUP_LIST_UNSUPPORTED_MS)
+  }
+  paintRemoteGroupPlaceholder(orca, key, entry, target, environment, row)
+}
+
+function paintRemoteGroupPlaceholder(orca, key, entry, target, environment, row) {
+  const where = hostLabels.get(`runtime:${environment}`) || environment
+  const lines = [
+    row?.label || 'Bot group',
+    row?.taskTitle ? `Members: ${row.taskTitle}` : null,
+    row?.title ? `Latest: ${row.title}` : null,
+    `// The room transcript lives on ${where}.`,
+    '// Orca only lets its own window read and post in a bot group.',
+    '// ↗ opens the group when that server shares a workspace.'
+  ].filter(Boolean)
+  setScreen(orca, key, entry, lines.join('\n'), 'group', null)
+  entry.nextAt = Date.now() + 20000
+}
+
+async function groupRevisionFor(target) {
+  const known = Number(target.groupRevision) || Number(fleetRowForTarget(target)?.groupRevision) || 0
+  if (known > 0) return known
+  if (environmentForChat(target)) return 0
+  const dbPath = findOrchestrationDb()
+  if (!dbPath) return 0
+  try {
+    const data = await readGroupDatabase(dbPath, null)
+    const group = (data.groups || []).find((item) => item.id === target.groupId)
+    return Number(group?.revision) > 0 ? Number(group.revision) : 0
+  } catch {
+    return 0
+  }
+}
+
+async function sendToGroup(orca, target, text) {
+  const environment = environmentForChat(target)
+  const groupId = target.groupId
+  if (!groupId) {
+    throw Object.assign(new Error('groupId required'), { code: 'invalid_params' })
+  }
+  const revision = await groupRevisionFor(target)
+  const messageId = randomUUID()
+  /** @type {string | null} */
+  let hostError = null
+  if (!environment && revision && orca.host.has('bots.groups.send')) {
+    try {
+      await orca.host.call('bots.groups.send', {
+        groupId,
+        revision,
+        messageId,
+        text
+      })
+      return { via: 'host' }
+    } catch (error) {
+      hostError = error?.message || String(error)
+      if (!isHostMethodMissing(error) && !groupAccessDenied(error)) {
+        throw Object.assign(new Error(`Could not post to the group (${hostError})`), {
+          code: 'action_failed'
+        })
+      }
+    }
+  }
+  const args = ['bot', 'group', 'send', '--group', groupId, `--text=${text}`, '--json']
+  if (revision) args.push('--revision', String(revision))
+  args.push('--message', messageId)
+  const sent = await runOrca(args, { environment, timeoutMs: 20000 })
+  if (sent.ok) return { via: 'cli' }
+  const detail = [hostError, sent.error].filter(Boolean).join(' · ')
+  const denied = groupAccessDenied(detail) || isCliUnsupported(sent.error) || isCliUnsupported(hostError)
+  const where = environment ? ` on ${hostLabels.get(`runtime:${environment}`) || environment}` : ''
+  throw Object.assign(
+    new Error(
+      denied
+        ? `Orca only accepts group posts from its own window${where}. Use ↗ to open the group, then post there.`
+        : `Could not post to the group (${detail || 'failed'})`
+    ),
+    { code: 'action_failed' }
+  )
 }
 
 /** Type into a chat as its owner would; a bot with no reachable chat gets mail instead. */
