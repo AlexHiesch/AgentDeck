@@ -1068,57 +1068,71 @@ function renderRail() {
 function renderFleetMeta() {
   const m = state.meta
   if (el.fleetMeta) {
-    el.fleetMeta.textContent = m
-      ? `${m.agents || 0} agents · ${m.bots || 0} bots · ${m.groups || 0} groups · ${m.terminals || 0} terms${
-          m.stale ? ' · from last session, refreshing…' : ''
+    if (!m) {
+      el.fleetMeta.innerHTML = '<p class="legend">Loading what you can drop on a pane…</p>'
+    } else {
+      const counts = [
+        `<strong>${m.agents || 0}</strong> agents`,
+        `<strong>${m.bots || 0}</strong> bots`,
+        m.groups ? `<strong>${m.groups}</strong> groups` : '',
+        `<strong>${m.terminals || 0}</strong> terminals`
+      ].filter(Boolean)
+      el.fleetMeta.innerHTML = `
+        <p class="legend">You can drop these on a pane</p>
+        <p class="legend-counts">${counts.join('<span class="legend-dot">·</span>')}</p>
+        ${
+          m.stale
+            ? '<p class="legend">Showing the previous list while this one refreshes.</p>'
+            : '<p class="legend">Each computer below is how many sessions that Orca returned. Bots are in the counts above, not in those session numbers.</p>'
         }`
-      : 'Fleet'
+    }
   }
   if (!el.fleetRoutes) return
   const cli = m?.cli
   const parts = []
   for (const route of cli?.routes || []) {
+    const who = route.key === 'local' ? 'This computer' : route.label
+    const title = route.ok
+      ? `${who} returned ${route.surfaces} agents, chats, and terminals in ${route.ms} ms. Bots are counted above, not in this number.`
+      : `${who}: ${route.error || 'did not answer'}`
+    const body = route.ok ? `${who} · ${route.surfaces} sessions` : `${who} · no answer`
     parts.push(
-      `<span class="route ${route.ok ? 'ok' : 'bad'}" title="${escapeAttr(
-        route.ok
-          ? `${route.label}: ${route.surfaces} surfaces in ${route.ms} ms`
-          : `${route.label}: ${route.error || 'did not answer'}`
-      )}">${escapeHtml(route.label)} ${route.ok ? route.surfaces : '✗'}</span>`
+      `<span class="route ${route.ok ? 'ok' : 'bad'}" title="${escapeAttr(title)}">${escapeHtml(body)}</span>`
     )
   }
   if (cli?.groups?.note) {
     parts.push(
-      `<span class="route bad" title="${escapeAttr(cli.groups.note)}">groups ${cli.groups.count || 0}</span>`
+      `<span class="route bad" title="${escapeAttr(cli.groups.note)}">bot groups · ${cli.groups.count || 0}</span>`
     )
   } else if (cli?.groups && cli.groups.ok) {
     parts.push(
-      `<span class="route ok" title="Bot groups on this computer and paired servers">groups ${cli.groups.count || 0}</span>`
+      `<span class="route ok" title="Bot groups on this computer and on paired servers. They are also included in the bot count above.">bot groups · ${cli.groups.count || 0}</span>`
     )
   } else if (cli?.groups && !cli.groups.ok) {
     parts.push(
-      `<span class="route bad" title="${escapeAttr(cli.groups.error || 'bot groups failed')}">groups ✗</span>`
+      `<span class="route bad" title="${escapeAttr(cli.groups.error || 'bot groups failed')}">bot groups · no answer</span>`
     )
   }
   if (cli?.bots && !cli.bots.ok) {
     parts.push(
-      `<span class="route bad" title="${escapeAttr(cli.bots.error || 'bot list failed')}">bots ✗</span>`
+      `<span class="route bad" title="${escapeAttr(cli.bots.error || 'bot list failed')}">bots · no answer</span>`
     )
   }
   for (const name of cli?.bots?.unreachable || []) {
     parts.push(
-      `<span class="route bad" title="Orca could not reach this server's bots">${escapeHtml(name)} bots ✗</span>`
+      `<span class="route bad" title="Orca could not reach this server's bots">${escapeHtml(name)} bots · no answer</span>`
     )
   }
   if (cli?.ok === false && !parts.length) {
     parts.push(
-      `<span class="route bad" title="${escapeAttr(cli.error || '')}">orca CLI unavailable</span>`
+      `<span class="route bad" title="${escapeAttr(cli.error || '')}">orca command unavailable</span>`
     )
   } else if (m?.partial || cli?.scanning) {
-    parts.push('<span class="route">scanning…</span>')
+    parts.push('<span class="route" title="Still asking a computer for its sessions">scanning…</span>')
   }
   if (cli?.callsPerMinute != null) {
     parts.push(
-      `<span class="route" title="orca CLI processes AgentDeck started in the last minute">${cli.callsPerMinute} cli/min</span>`
+      `<span class="route" title="How many orca processes AgentDeck started in the last minute to read paired servers, chats, bots, and rendered screens. Open terminals on this computer are read without that.">${cli.callsPerMinute} Orca commands in the last minute</span>`
     )
   }
   el.fleetRoutes.innerHTML = parts.join('')
@@ -1467,10 +1481,8 @@ function renderPaneShell(pane) {
         }
         <button class="icon-btn" type="button" data-action="focus" title="${
           binding.kind === 'group'
-            ? 'Open this group in Orca'
-            : chat
-              ? 'Open this chat in Orca'
-              : 'Focus terminal (keep AgentDeck)'
+            ? 'Show this group in Orca. Does not start anything new.'
+            : 'Show this in Orca if it is already open. Does not wake an asleep session.'
         }" ${live ? '' : 'disabled'}>↗</button>
         <button class="icon-btn" type="button" data-action="clear" title="Clear pane">×</button>
       </div>
@@ -1863,7 +1875,7 @@ function patchPaneChrome() {
     const stale = pane.binding?.stale?.status && pane.binding.stale.status !== 'ok'
     node.classList.toggle('selected', state.selectedPaneIds.has(pane.id))
     node.classList.toggle('stale', Boolean(stale))
-    for (const key of ['idle', 'ready', 'run', 'you', 'gone']) {
+    for (const key of ['idle', 'ready', 'run', 'you', 'gone', 'asleep']) {
       node.classList.toggle(`status-${key}`, status.key === key)
     }
     // Back-compat class used by older CSS.
@@ -1873,6 +1885,11 @@ function patchPaneChrome() {
     if (swatch) {
       swatch.style.background = pane.borderColor
       swatch.title = `Border color ${pane.borderColor}`
+    }
+    const titleInput = node.querySelector('.pane-title')
+    if (titleInput && document.activeElement !== titleInput) {
+      const nextTitle = paneDisplayTitle(pane)
+      if (titleInput.value !== nextTitle) titleInput.value = nextTitle
     }
     const runStatus = node.querySelector('.run-status')
     if (runStatus) {
@@ -2039,6 +2056,17 @@ function paneRunStatus(pane) {
   const key = screenKey(binding)
   // A chat's own transcript says whether a turn is running; it is fresher than the fleet scan.
   const chatState = isChatBinding(binding) ? state.screens[key]?.state : null
+  const marked = String(binding.agentState || '').toLowerCase()
+  if ((marked === 'asleep' || marked === 'sleeping' || marked === 'paused') && chatState !== 'working') {
+    const paused = marked === 'paused'
+    return {
+      key: 'asleep',
+      label: paused ? 'paused' : 'asleep',
+      title: paused
+        ? 'This bot is paused in Orca. It stays on the list.'
+        : 'Not open in Orca. The pane is the saved transcript. Wake opens it.'
+    }
+  }
   const agentState = String(
     chatState || attentionStateFor(binding) || binding.agentState || ''
   ).toLowerCase()
@@ -2069,7 +2097,7 @@ function paneRunStatus(pane) {
   if (binding.kind === 'agent' || binding.kind === 'bot') {
     return { key: 'ready', label: 'ready', title: 'No attention signal — treating as ready' }
   }
-  return { key: 'ready', label: 'live', title: 'Terminal bound and quiet' }
+  return { key: 'ready', label: 'quiet', title: 'This terminal is open and nothing new is printing' }
 }
 
 function attentionStateFor(binding) {
@@ -2263,7 +2291,6 @@ function layoutSignature(layout) {
             key: screenKey(p.binding),
             workspaceId: p.binding.workspaceId,
             kind: p.binding.kind,
-            label: p.binding.label,
             stale: p.binding.stale?.status && p.binding.stale.status !== 'ok' ? p.binding.stale : null
           }
         : null
@@ -2493,8 +2520,9 @@ function showCtxMenu(x, y, paneId) {
   el.ctxMenu.dataset.paneId = paneId
   el.ctxMenu.innerHTML = `
     <button type="button" data-ctx="focus">${
-      isChatBinding(pane?.binding) ? 'Open chat in Orca' : 'Focus terminal (keep AgentDeck)'
+      isChatBinding(pane?.binding) ? 'Show in Orca if it is open' : 'Show the terminal in Orca'
     }</button>
+    <button type="button" data-ctx="wake" ${pane?.binding ? '' : 'disabled'}>Wake in Orca</button>
     <button type="button" data-ctx="focus-open" ${
       pane?.binding?.workspaceId ? '' : 'disabled'
     }>Open workspace in Orca</button>
@@ -2523,6 +2551,10 @@ async function onCtxMenuClick(event) {
   const pane = state.layout?.panes.find((p) => p.id === paneId)
   if (action === 'focus') {
     await openInOrca(paneId, { openWorkspace: false })
+    return
+  }
+  if (action === 'wake') {
+    await openInOrca(paneId, { openWorkspace: true, wake: true })
     return
   }
   if (action === 'focus-open') {
@@ -2590,19 +2622,27 @@ async function onCtxMenuClick(event) {
   }
 }
 
-async function openInOrca(paneId, { openWorkspace = false } = {}) {
+async function openInOrca(paneId, { openWorkspace = false, wake = false } = {}) {
   const pane = state.layout?.panes.find((p) => p.id === paneId)
   if (!pane?.binding) return
   try {
-    // Soft focus keeps AgentDeck mounted; hard openWorkspace can hide the panel
-    // for some harnesses (noticed with Copilot).
+    // The arrow only reveals something already open. Wake is the action that
+    // reopens an asleep session, and it can cover AgentDeck.
     const result = await request('deck.focus', {
       ...screenTarget(pane.binding),
       workspaceId: pane.binding.workspaceId,
-      openWorkspace
+      openWorkspace,
+      wake
     })
+    if (result?.asleep && pane.binding) {
+      pane.binding = { ...pane.binding, agentState: 'asleep' }
+      patchPaneChrome()
+    }
     if (result && result.focused === false && result.reason) {
-      state.error = `Could not open it in Orca: ${result.reason}`
+      state.error = result.asleep ? result.reason : `Could not show it in Orca: ${result.reason}`
+      updateStatus()
+    } else if (result?.focused) {
+      state.error = null
       updateStatus()
     }
   } catch (error) {
@@ -2810,25 +2850,42 @@ async function refreshScreens({ force = false, priority = [] } = {}) {
 }
 
 function updateStatus() {
-  const bound = (state.layout?.panes || []).filter((p) => p.binding).length
-  const needs = (state.layout?.panes || []).filter(
-    (p) => p.binding && surfaceNeedsYou(p.binding)
-  ).length
-  const sync = state.lastFleetAt
-    ? `synced ${Math.max(0, Math.round((Date.now() - state.lastFleetAt) / 1000))}s ago`
-    : 'not synced'
+  const panes = state.layout?.panes || []
+  const bound = panes.filter((p) => p.binding).length
+  const needs = panes.filter((p) => p.binding && surfaceNeedsYou(p.binding)).length
+  const secs = state.lastFleetAt
+    ? Math.max(0, Math.round((Date.now() - state.lastFleetAt) / 1000))
+    : null
+  const updated =
+    secs == null ? 'list not loaded yet' : secs <= 1 ? 'list updated just now' : `list updated ${secs}s ago`
+  const grid =
+    state.layout?.mode === 'flexible'
+      ? 'grid grows as you add panes'
+      : `${state.layout?.cols || 0}×${state.layout?.rows || 0} grid`
+  const refresh = state.liveFleet ? 'auto-refresh on' : 'auto-refresh off'
   const parts = [
-    `${state.catalog.length} fleet`,
-    `${bound}/${state.layout?.panes.length || 0} panes`,
-    state.layout?.mode === 'flexible' ? 'flexible' : `${state.layout?.cols}×${state.layout?.rows}`,
-    state.liveFleet ? `live · ${sync}` : `manual · ${sync}`
+    `${state.catalog.length} surfaces on the list`,
+    `${bound} of ${panes.length} panes filled`,
+    grid,
+    refresh,
+    updated
   ]
-  if (state.selectedPaneIds.size > 1) parts.push(`${state.selectedPaneIds.size} selected`)
+  if (state.selectedPaneIds.size > 1) parts.push(`${state.selectedPaneIds.size} panes selected`)
   if (needs > 0) parts.push(`${needs} need you`)
-  if (state.meta?.cliOk === false) parts.push('orca CLI unavailable')
+  if (state.meta?.cliOk === false) parts.push('orca command unavailable')
   if (state.error) parts.push(state.error)
   el.status.textContent = parts.join(' · ')
-  el.status.title = (state.meta?.warnings || []).join('\n')
+  const glossary = [
+    `${state.catalog.length} is every agent, bot, group, and terminal on the list. The rail breaks that into kinds.`,
+    `${bound} of ${panes.length} panes have something dropped on them.`,
+    grid,
+    state.liveFleet
+      ? 'Auto-refresh asks each computer again on a timer.'
+      : 'Auto-refresh is off. The list changes when you click Refresh fleet.',
+    updated
+  ]
+  const warnings = (state.meta?.warnings || []).filter(Boolean)
+  el.status.title = [...glossary, ...warnings].join('\n')
   el.status.classList.toggle('warn', needs > 0 || Boolean(state.error) || state.meta?.cliOk === false)
 }
 

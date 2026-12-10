@@ -14,6 +14,7 @@ import {
 } from './create-surface.mjs'
 import { formatGroupTranscript, groupCatalogRow, isCliUnsupported, readGroupDatabase } from './groups.mjs'
 import { normalizePane, reconcileBinding } from './main.mjs'
+import { interpretAgentShow, mergeLiveTerminal, pairedEnvironment } from './surface-state.mjs'
 
 test('worktree selector prefixes ids that contain ::', () => {
   assert.equal(worktreeSelector('repo::/tmp/app'), 'id:repo::/tmp/app')
@@ -35,6 +36,10 @@ test('installed harnesses and launch results', () => {
     outcomeKind: 'chat',
     detail: null
   })
+  assert.equal(
+    describeLaunch({ result: { terminal: { handle: 'term_new' } } }).terminalId,
+    'term_new'
+  )
   const workspace = {
     id: 'repo::/tmp/app',
     name: 'app',
@@ -209,4 +214,36 @@ test('reconcile keeps a fresh terminal and a group that is still in the roster',
   assert.equal(normalized.binding.kind, 'group')
   assert.equal(normalized.binding.groupId, 'grp_1')
   assert.equal(normalized.binding.groupRevision, 2)
+})
+
+test('paired servers are not every host id, and asleep sessions are not open windows', () => {
+  const routes = [{ key: 'runtime:agentbox', environment: 'agentbox', name: 'agentbox', label: 'agentbox' }]
+  assert.equal(pairedEnvironment(['local'], routes), null)
+  assert.equal(pairedEnvironment(['ssh:box'], routes), null)
+  assert.equal(pairedEnvironment(['runtime:agentbox'], routes), 'agentbox')
+  assert.equal(pairedEnvironment(['some-machine-id'], routes), null)
+  assert.equal(pairedEnvironment(['agentbox'], []), 'agentbox')
+
+  assert.deepEqual(interpretAgentShow({ places: [] }), {
+    open: false,
+    asleep: true,
+    terminalId: null,
+    workspaceId: null
+  })
+  assert.equal(
+    interpretAgentShow({ places: [{ sleeping: true, worktreeId: 'wt' }] }).asleep,
+    true
+  )
+  assert.equal(
+    interpretAgentShow({ places: [{ terminalId: 'term_live', worktreeId: 'wt' }] }).open,
+    true
+  )
+
+  const once = mergeLiveTerminal('❯ hello\n\nanswer', 'the prompt\nnew line from the shell')
+  assert.match(once, /── live terminal ──/)
+  assert.match(once, /new line from the shell/)
+  const again = mergeLiveTerminal(once, 'the prompt\nstill typing')
+  assert.equal(again.split('── live terminal ──').length, 2)
+  assert.match(again, /still typing/)
+  assert.doesNotMatch(again, /new line from the shell/)
 })

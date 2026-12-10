@@ -98,7 +98,13 @@ export function describeLaunch(payload) {
   const terminal = root.terminal && typeof root.terminal === 'object' ? root.terminal : null
   const receipt = root.receipt && typeof root.receipt === 'object' ? root.receipt : null
   return {
-    terminalId: firstString(outcome?.terminalId, root.terminalId, terminal?.id),
+    terminalId: firstString(
+      outcome?.terminalId,
+      root.terminalId,
+      terminal?.handle,
+      terminal?.id,
+      terminal?.terminalId
+    ),
     chatId: firstString(
       outcome?.chatId,
       outcome?.sessionId,
