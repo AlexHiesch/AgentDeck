@@ -2,10 +2,10 @@
   "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
   "execution": "trusted-worker",
-  "id": "omniview",
-  "name": "OmniView",
-  "version": "1.4.6",
-  "description": "Cross-worktree command center: mosaic up to 16 live agents, chats, bots, and terminals from this computer and paired Orca servers into saved OmniView sessions.",
+  "id": "agentdeck",
+  "name": "AgentDeck",
+  "version": "1.5.0",
+  "description": "Cross-worktree command center: mosaic up to 16 live agents, chats, bots, and terminals from this computer and paired Orca servers into saved AgentDeck sessions.",
   "author": {
     "name": "Alex Hiesch",
     "url": "https://github.com/AlexHiesch"
@@ -22,7 +22,7 @@
     "panels": [
       {
         "id": "command-center",
-        "title": "OmniView",
+        "title": "AgentDeck",
         "icon": {
           "path": "M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z",
           "viewBox": "0 0 24 24",
@@ -35,8 +35,8 @@
     ],
     "commands": [
       {
-        "id": "omni.refresh",
-        "title": "OmniView: Refresh fleet"
+        "id": "deck.refresh",
+        "title": "AgentDeck: Refresh fleet"
       }
     ],
     "events": [
@@ -55,12 +55,12 @@
     ],
     "statusBarItems": [
       {
-        "id": "omni-attention",
-        "text": "OmniView",
+        "id": "deck-attention",
+        "text": "AgentDeck",
         "icon": "globe",
         "tone": "neutral",
-        "tooltip": "Open OmniView from the right sidebar",
-        "command": "omni.refresh"
+        "tooltip": "Open AgentDeck from the right sidebar",
+        "command": "deck.refresh"
       }
     ],
     "settings": [
@@ -92,7 +92,7 @@
       {
         "key": "maxCatalogTerminals",
         "title": "Max terminals scanned per workspace",
-        "description": "Caps how many terminals OmniView lists from each workspace when building the catalog.",
+        "description": "Caps how many terminals AgentDeck lists from each workspace when building the catalog.",
         "type": "integer",
         "default": 50,
         "minimum": 1,
@@ -101,7 +101,7 @@
       {
         "key": "liveFleet",
         "title": "Live fleet sync",
-        "description": "Keep the fleet list current while OmniView is visible. Off: the list only updates on Refresh fleet.",
+        "description": "Keep the fleet list current while AgentDeck is visible. Off: the list only updates on Refresh fleet.",
         "type": "boolean",
         "default": true
       },

@@ -1,14 +1,14 @@
 'use strict'
 
 /**
- * OmniView panel — keeps the DOM stable while screens poll so compose never loses focus.
+ * AgentDeck panel — keeps the DOM stable while screens poll so compose never loses focus.
  * Full harness TUIs (slash commands, handoff menus) live in Orca; we open/focus there.
  */
 
 /** @typedef {{ id: string, title: string, borderColor: string, binding: object | null }} Pane */
 
-const COMPOSE_HISTORY_KEY = 'omni.composeHistory'
-const COMPOSE_UNSENT_KEY = 'omni.composeUnsent'
+const COMPOSE_HISTORY_KEY = 'deck.composeHistory'
+const COMPOSE_UNSENT_KEY = 'deck.composeUnsent'
 const SCREEN_CACHE_MAX = 64
 
 function loadLocal(key, fallback) {
@@ -119,7 +119,7 @@ async function boot() {
 
   wireChrome()
   try {
-    const snapshot = await request('omni.getState')
+    const snapshot = await request('deck.getState')
     applySnapshot(snapshot)
     render(true)
     startPolling()
@@ -133,7 +133,7 @@ async function boot() {
 
   if (orca.plugin?.on) {
     unsubs.push(
-      orca.plugin.on('omni.catalog', (payload) => {
+      orca.plugin.on('deck.catalog', (payload) => {
         const before = layoutSignature(state.layout)
         state.catalog = payload.catalog || []
         state.meta = payload.meta || state.meta
@@ -156,12 +156,12 @@ async function boot() {
       })
     )
     unsubs.push(
-      orca.plugin.on('omni.screens', (payload) => {
+      orca.plugin.on('deck.screens', (payload) => {
         ingestScreens(payload?.screens)
       })
     )
     unsubs.push(
-      orca.plugin.on('omni.attention', (payload) => {
+      orca.plugin.on('deck.attention', (payload) => {
         if (!payload?.paneKey) return
         state.attention[payload.paneKey] = payload
         if (payload.terminalId) state.attention[`term:${payload.terminalId}`] = payload
@@ -195,7 +195,7 @@ function wireChrome() {
   document.getElementById('add-pane')?.addEventListener('click', async () => {
     try {
       await flushPersist()
-      const result = await request('omni.addPane')
+      const result = await request('deck.addPane')
       applySessionResult(result)
       state.dirty = false
       render(true)
@@ -212,7 +212,7 @@ function wireChrome() {
       state.layout?.panes[state.layout.panes.length - 1]?.id
     try {
       await flushPersist()
-      const result = await request('omni.removePane', { id })
+      const result = await request('deck.removePane', { id })
       applySessionResult(result)
       state.dirty = false
       state.selectedPaneIds.delete(id)
@@ -307,7 +307,7 @@ function wireSessionChrome() {
         okLabel: 'Create'
       })
       if (name == null) return
-      const result = await request('omni.createSession', {
+      const result = await request('deck.createSession', {
         name: name.trim() || undefined
       })
       applySessionResult(result)
@@ -320,7 +320,7 @@ function wireSessionChrome() {
 
   document.getElementById('session-dup')?.addEventListener('click', () => {
     void runSessionOp(async () => {
-      const result = await request('omni.duplicateSession', {
+      const result = await request('deck.duplicateSession', {
         id: activeSessionId()
       })
       applySessionResult(result)
@@ -343,7 +343,7 @@ function wireSessionChrome() {
       if (name == null) return
       const trimmed = name.trim()
       if (!trimmed || trimmed === current) return
-      const result = await request('omni.renameSession', {
+      const result = await request('deck.renameSession', {
         id: activeSessionId(),
         name: trimmed
       })
@@ -369,7 +369,7 @@ function wireSessionChrome() {
         okLabel: 'Delete'
       })
       if (!ok) return
-      const result = await request('omni.deleteSession', { id })
+      const result = await request('deck.deleteSession', { id })
       applySessionResult(result)
       state.dirty = false
       state.selectedPaneIds.clear()
@@ -532,7 +532,7 @@ function setPluginVersion(version) {
   const v = String(version || fallback || '').trim()
   if (!v || v === '…' || v === '...') return
   versionEl.textContent = v.startsWith('v') ? v : `v${v}`
-  versionEl.title = `OmniView plugin ${versionEl.textContent}`
+  versionEl.title = `AgentDeck plugin ${versionEl.textContent}`
 }
 
 function rememberActiveLayout() {
@@ -664,12 +664,12 @@ function autoDensityFactor() {
 function applyTextZoom() {
   const zoom = (clampZoom(state.textZoom) / 100) * autoDensityFactor()
   const root = document.documentElement
-  root.style.setProperty('--omni-zoom', String(zoom))
+  root.style.setProperty('--deck-zoom', String(zoom))
   // Keep spacing tokens in sync for any inline consumers / future chrome.
-  root.style.setProperty('--omni-gap', `calc(8px * ${zoom})`)
-  root.style.setProperty('--omni-pad', `calc(8px * ${zoom})`)
-  root.style.setProperty('--omni-pad-sm', `calc(5px * ${zoom})`)
-  root.style.setProperty('--omni-pad-xs', `calc(4px * ${zoom})`)
+  root.style.setProperty('--deck-gap', `calc(8px * ${zoom})`)
+  root.style.setProperty('--deck-pad', `calc(8px * ${zoom})`)
+  root.style.setProperty('--deck-pad-sm', `calc(5px * ${zoom})`)
+  root.style.setProperty('--deck-pad-xs', `calc(4px * ${zoom})`)
   document.body.classList.toggle('dense', (state.layout?.panes?.length || 0) >= 9)
   const reset = document.getElementById('zoom-reset')
   if (reset) {
@@ -679,7 +679,7 @@ function applyTextZoom() {
 
 async function persistUiPrefs() {
   try {
-    await request('omni.setUi', { textZoom: state.textZoom })
+    await request('deck.setUi', { textZoom: state.textZoom })
   } catch {
     /* non-fatal */
   }
@@ -746,7 +746,7 @@ function renderSessions() {
           void refreshScreens()
         }
         const before = layoutSignature(state.layout)
-        const result = await request('omni.switchSession', { id })
+        const result = await request('deck.switchSession', { id })
         applySessionResult(result)
         state.dirty = false
         state.selectedPaneIds.clear()
@@ -809,7 +809,7 @@ function renderRail() {
     const hints = []
     if (state.hostFilter === 'remote') {
       hints.push(
-        'No surfaces on a paired server. OmniView asks each server from <code>orca host list</code> for its terminals, chats and bots; the line above shows which ones answered.'
+        'No surfaces on a paired server. AgentDeck asks each server from <code>orca host list</code> for its terminals, chats and bots; the line above shows which ones answered.'
       )
     }
     if (state.kindFilter === 'bot') {
@@ -887,7 +887,7 @@ function renderFleetMeta() {
   }
   if (cli?.callsPerMinute != null) {
     parts.push(
-      `<span class="route" title="orca CLI processes OmniView started in the last minute">${cli.callsPerMinute} cli/min</span>`
+      `<span class="route" title="orca CLI processes AgentDeck started in the last minute">${cli.callsPerMinute} cli/min</span>`
     )
   }
   el.fleetRoutes.innerHTML = parts.join('')
@@ -1000,8 +1000,8 @@ function agentGlyph(agent) {
 function agentIconId(agent) {
   const raw = String(agent || '').trim().toLowerCase()
   if (!raw) return null
-  const svgs = window.OMNI_AGENT_SVG || {}
-  const pngs = window.OMNI_AGENT_PNG || []
+  const svgs = window.DECK_AGENT_SVG || {}
+  const pngs = window.DECK_AGENT_PNG || []
   const has = (id) => Boolean(svgs[id]) || pngs.includes(id)
   const alias = { opencode2: 'opencode', 'claude-agent-teams': 'claude', dsb: 'dsh', gpt: 'codex', openai: 'codex' }
   if (alias[raw]) return alias[raw]
@@ -1014,14 +1014,14 @@ function agentIconId(agent) {
 function agentIconHtml(agent) {
   const id = agentIconId(agent)
   if (!id) return null
-  const svg = (window.OMNI_AGENT_SVG || {})[id]
+  const svg = (window.DECK_AGENT_SVG || {})[id]
   if (svg) return svg
-  const data = (window.OMNI_AGENT_DATA || {})[id]
+  const data = (window.DECK_AGENT_DATA || {})[id]
   const src = data || `./icons/agents/${escapeAttr(id)}.png`
   return `<img src="${escapeAttr(src)}" alt="" draggable="false" />`
 }
 
-/** The picture a bot's owner gave it. Orca only lets OmniView read it for bots on this computer. */
+/** The picture a bot's owner gave it. Orca only lets AgentDeck read it for bots on this computer. */
 function botAvatarFor(item) {
   if (!item?.botAddress || isRemoteSurface(item) || item.botOn) return null
   return state.meta?.botAvatars?.[`local:${String(item.botAddress).toLowerCase()}`] || null
@@ -1031,8 +1031,8 @@ function botIconHtml(item) {
   const avatar = botAvatarFor(item)
   const tile = (inner, color) =>
     `<span class="avatar-tile" style="background:${escapeAttr(color || '#b3dbf4')}">${inner}</span>`
-  if (avatar?.kind === 'mascot' && (window.OMNI_BOT_MASCOTS || []).includes(avatar.id)) {
-    const data = (window.OMNI_BOT_DATA || {})[avatar.id]
+  if (avatar?.kind === 'mascot' && (window.DECK_BOT_MASCOTS || []).includes(avatar.id)) {
+    const data = (window.DECK_BOT_DATA || {})[avatar.id]
     const src = data || `./icons/mascots/${escapeAttr(avatar.id)}.webp`
     return tile(
       `<img src="${escapeAttr(src)}" alt="" draggable="false" />`,
@@ -1222,7 +1222,7 @@ function renderPaneShell(pane) {
             : ''
         }
         <button class="icon-btn" type="button" data-action="focus" title="${
-          chat ? 'Open this chat in Orca' : 'Focus terminal (keep OmniView)'
+          chat ? 'Open this chat in Orca' : 'Focus terminal (keep AgentDeck)'
         }" ${live ? '' : 'disabled'}>↗</button>
         <button class="icon-btn" type="button" data-action="clear" title="Clear pane">×</button>
       </div>
@@ -1377,7 +1377,7 @@ function wirePaneNode(node) {
     const surfaceId = event.target.value
     if (!surfaceId) return
     try {
-      const result = await request('omni.rebindPane', { paneId, surfaceId })
+      const result = await request('deck.rebindPane', { paneId, surfaceId })
       applySessionResult(result)
       remountGridDom()
       await refreshScreens()
@@ -1491,7 +1491,7 @@ async function sendFromCompose(paneId, compose) {
   compose.value = ''
   rememberUnsent(paneId, '')
   try {
-    await request('omni.send', { ...screenTarget(binding), text, enter: true })
+    await request('deck.send', { ...screenTarget(binding), text, enter: true })
     state.error = null
     // The worker pushes the new screen itself; this only asks sooner, without a remount.
     setTimeout(() => refreshScreens({ priority: [key] }), isChatBinding(binding) ? 1200 : 350)
@@ -1933,7 +1933,7 @@ async function applyGrid(cols, rows) {
   try {
     // Flush first so reshape uses the board you just bound — never a stale empty store.
     await flushPersist()
-    const result = await request('omni.applyGrid', { cols, rows })
+    const result = await request('deck.applyGrid', { cols, rows })
     applySessionResult(result)
     state.dirty = false
     render(true)
@@ -1963,7 +1963,7 @@ async function flushPersist() {
   }
   const run = persistChain.then(async () => {
     try {
-      const result = await request('omni.setLayout', { layout: snapshot })
+      const result = await request('deck.setLayout', { layout: snapshot })
       // Only apply server echo if we haven't edited again meanwhile.
       if (!state.dirty || layoutSignature(state.layout) === layoutSignature(snapshot)) {
         applySessionResult(result)
@@ -2019,7 +2019,7 @@ function onCatalogDragStart(event) {
   event.currentTarget.classList.add('dragging')
   event.dataTransfer.effectAllowed = 'copy'
   // dataTransfer is the source of truth — dragend can clear state.drag before drop.
-  event.dataTransfer.setData('text/omni-surface', id)
+  event.dataTransfer.setData('text/deck-surface', id)
   event.dataTransfer.setData('text/plain', item.label || id)
 }
 
@@ -2027,7 +2027,7 @@ function onPaneReorderDragStart(event) {
   const paneId = event.currentTarget.getAttribute('data-pane-id')
   state.drag = { type: 'pane', paneId }
   event.dataTransfer.effectAllowed = 'move'
-  event.dataTransfer.setData('text/omni-pane', paneId)
+  event.dataTransfer.setData('text/deck-pane', paneId)
   event.dataTransfer.setData('text/plain', paneId)
 }
 
@@ -2045,14 +2045,14 @@ function onPaneDragOver(event) {
   const types = [...(event.dataTransfer?.types || [])]
   const canDrop =
     Boolean(state.drag) ||
-    types.includes('text/omni-surface') ||
-    types.includes('text/omni-pane') ||
+    types.includes('text/deck-surface') ||
+    types.includes('text/deck-pane') ||
     types.includes('text/plain')
   if (!canDrop) return
   event.preventDefault()
   event.currentTarget.classList.add('drop-target')
   event.dataTransfer.dropEffect =
-    state.drag?.type === 'pane' || types.includes('text/omni-pane') ? 'move' : 'copy'
+    state.drag?.type === 'pane' || types.includes('text/deck-pane') ? 'move' : 'copy'
 }
 
 function onPaneDragLeave(event) {
@@ -2068,7 +2068,7 @@ function onPaneDrop(event) {
   if (!targetId || !state.layout) return
 
   const surfaceId =
-    event.dataTransfer.getData('text/omni-surface') ||
+    event.dataTransfer.getData('text/deck-surface') ||
     (state.drag?.type === 'catalog' ? state.drag.item?.id : '') ||
     ''
   if (surfaceId) {
@@ -2083,7 +2083,7 @@ function onPaneDrop(event) {
   }
 
   const sourceId =
-    event.dataTransfer.getData('text/omni-pane') ||
+    event.dataTransfer.getData('text/deck-pane') ||
     (state.drag?.type === 'pane' ? state.drag.paneId : '') ||
     ''
   if (sourceId && sourceId !== targetId) shufflePanes(sourceId, targetId)
@@ -2094,7 +2094,7 @@ function onCatalogDoubleClick(event) {
   const id = event.currentTarget.getAttribute('data-id')
   const item = state.catalog.find((c) => c.id === id)
   if (!isBindableSurface(item)) {
-    if (item?.workspaceId) void request('omni.openWorkspace', { workspaceId: item.workspaceId })
+    if (item?.workspaceId) void request('deck.openWorkspace', { workspaceId: item.workspaceId })
     return
   }
   const targetId =
@@ -2220,7 +2220,7 @@ function showCtxMenu(x, y, paneId) {
   el.ctxMenu.dataset.paneId = paneId
   el.ctxMenu.innerHTML = `
     <button type="button" data-ctx="focus">${
-      isChatBinding(pane?.binding) ? 'Open chat in Orca' : 'Focus terminal (keep OmniView)'
+      isChatBinding(pane?.binding) ? 'Open chat in Orca' : 'Focus terminal (keep AgentDeck)'
     }</button>
     <button type="button" data-ctx="focus-open" ${
       pane?.binding?.workspaceId ? '' : 'disabled'
@@ -2258,7 +2258,7 @@ async function onCtxMenuClick(event) {
   }
   if (action === 'copy-context' && pane?.binding) {
     try {
-      const { text } = await request('omni.copyContext', {
+      const { text } = await request('deck.copyContext', {
         terminalId: pane.binding.terminalId,
         workspaceId: pane.binding.workspaceId,
         hostId: pane.binding.hostId,
@@ -2305,7 +2305,7 @@ async function onCtxMenuClick(event) {
   }
   if (action === 'remove') {
     try {
-      const { layout } = await request('omni.removePane', { id: paneId })
+      const { layout } = await request('deck.removePane', { id: paneId })
       state.layout = layout
       state.selectedPaneIds.delete(paneId)
       render(true)
@@ -2320,9 +2320,9 @@ async function openInOrca(paneId, { openWorkspace = false } = {}) {
   const pane = state.layout?.panes.find((p) => p.id === paneId)
   if (!pane?.binding) return
   try {
-    // Soft focus keeps OmniView mounted; hard openWorkspace can hide the panel
+    // Soft focus keeps AgentDeck mounted; hard openWorkspace can hide the panel
     // for some harnesses (noticed with Copilot).
-    const result = await request('omni.focus', {
+    const result = await request('deck.focus', {
       ...screenTarget(pane.binding),
       workspaceId: pane.binding.workspaceId,
       openWorkspace
@@ -2410,7 +2410,7 @@ async function refreshFleet(manual) {
       el.status.textContent = 'Rescanning hosts, chats and bots…'
     }
     const before = layoutSignature(state.layout)
-    const result = await request('omni.refreshCatalog', { manual: Boolean(manual) }, 60000)
+    const result = await request('deck.refreshCatalog', { manual: Boolean(manual) }, 60000)
     state.catalog = result.catalog || []
     state.meta = result.meta || state.meta
     state.lastFleetAt = result.at || Date.now()
@@ -2438,7 +2438,7 @@ async function refreshFleet(manual) {
 
 /**
  * Ask the worker for screens newer than the ones already shown. The answer is
- * immediate (cached text); slow reads arrive later as `omni.screens` pushes.
+ * immediate (cached text); slow reads arrive later as `deck.screens` pushes.
  */
 let screensPending = null
 async function refreshScreens({ force = false, priority = [] } = {}) {
@@ -2500,7 +2500,7 @@ async function refreshScreens({ force = false, priority = [] } = {}) {
   screensInflight = true
   try {
     const result = await request(
-      'omni.readScreens',
+      'deck.readScreens',
       { targets, known, priority: [...wanted], force },
       20000
     )

@@ -1,5 +1,5 @@
 /**
- * OmniView worker — fleet catalog (local + remote), screens, flexible layouts, attention.
+ * AgentDeck worker — fleet catalog (local + remote), screens, flexible layouts, attention.
  */
 
 import { spawn } from 'node:child_process'
@@ -8,10 +8,10 @@ import { mkdir, readFile, readdir, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const LAYOUT_KEY = 'omni.layout'
-const CATALOG_CACHE_KEY = 'omni.catalogCache'
+const LAYOUT_KEY = 'deck.layout'
+const CATALOG_CACHE_KEY = 'deck.catalogCache'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.4.6'
+const PLUGIN_VERSION = '1.5.0'
 
 /** Agents whose terminal transcripts `orca agent read` can parse. Everyone else is a live terminal. */
 const TRANSCRIPT_AGENTS = new Set([
@@ -122,7 +122,7 @@ const AGENT_ALIASES = {
   'open-code': 'opencode',
   'open_code': 'opencode'
 }
-const UI_KEY = 'omni.ui'
+const UI_KEY = 'deck.ui'
 const BORDER_PALETTE = [
   '#3d9cf0',
   '#2ec4b6',
@@ -174,12 +174,12 @@ export default function activate(orca) {
       return fn(input, ctx)
     })
 
-  orca.commands.register('omni.refresh', async () => {
+  orca.commands.register('deck.refresh', async () => {
     const value = await getCatalog(orca, { maxAgeMs: 0, forceCli: true })
     await pushAttentionStatus(orca)
     await broadcastCatalog(orca, value)
     const { catalog, meta } = value
-    return `OmniView: ${catalog.length} surfaces (${meta.localWorkspaces} local workspaces · ${meta.remoteSurfaces} remote surfaces).`
+    return `AgentDeck: ${catalog.length} surfaces (${meta.localWorkspaces} local workspaces · ${meta.remoteSurfaces} remote surfaces).`
   })
 
   orca.events.on('agent.status.changed', async (payload) => {
@@ -192,7 +192,7 @@ export default function activate(orca) {
       receivedAt: payload.receivedAt ?? Date.now()
     })
     const needsYou = payload.state === 'blocked' || payload.state === 'waiting'
-    orca.panels.post('omni.attention', {
+    orca.panels.post('deck.attention', {
       paneKey: key,
       state: payload.state,
       workspaceId: payload.workspaceId ?? null,
@@ -215,7 +215,7 @@ export default function activate(orca) {
     if (needsYou) {
       try {
         await orca.host.call('notifications.show', {
-          title: 'OmniView — needs you',
+          title: 'AgentDeck — needs you',
           body: payload.title || payload.terminalId || 'An agent is waiting'
         })
       } catch {
@@ -238,7 +238,7 @@ export default function activate(orca) {
     if (panelActive()) scheduleFleetRefresh(orca, 1200)
   })
 
-  handle('omni.getState', async () => {
+  handle('deck.getState', async () => {
     const [store, pollMs, fleetMs, ui] = await Promise.all([
       loadStore(orca),
       readPollMs(orca),
@@ -275,7 +275,7 @@ export default function activate(orca) {
     }
   })
 
-  handle('omni.refreshCatalog', async (input) => {
+  handle('deck.refreshCatalog', async (input) => {
     // A manual refresh also re-runs the CLI tier (paired servers, bots).
     const value = input?.manual
       ? await getCatalog(orca, { maxAgeMs: 0, forceCli: true })
@@ -292,7 +292,7 @@ export default function activate(orca) {
     }
   })
 
-  handle('omni.setUi', async (input) => {
+  handle('deck.setUi', async (input) => {
     const current = await loadUi(orca)
     const next = {
       ...current,
@@ -302,7 +302,7 @@ export default function activate(orca) {
     return { ui: next }
   })
 
-  handle('omni.setLayout', async (input) => {
+  handle('deck.setLayout', async (input) => {
     const store = await loadStore(orca)
     const session = getActiveSession(store)
     const incoming = input?.layout && typeof input.layout === 'object' ? input.layout : {}
@@ -327,13 +327,13 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('omni.listSessions', async () => {
+  handle('deck.listSessions', async () => {
     const store = await loadStore(orca)
     return { store: publicStore(store), layout: activeLayoutView(store) }
   })
 
   // Session ops are storage-only (no fleet rebuild) so New/Rename/Switch stay snappy.
-  handle('omni.createSession', async (input) => {
+  handle('deck.createSession', async (input) => {
     const store = await loadStore(orca)
     const name = String(input?.name || '').trim() || uniqueSessionName(store, 'Session')
     const blank = normalizeSession(
@@ -351,7 +351,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('omni.switchSession', async (input) => {
+  handle('deck.switchSession', async (input) => {
     const store = await loadStore(orca)
     const id = String(input?.id || '')
     if (!store.sessions.some((s) => s.id === id)) {
@@ -363,7 +363,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('omni.renameSession', async (input) => {
+  handle('deck.renameSession', async (input) => {
     const store = await loadStore(orca)
     const id = String(input?.id || store.activeSessionId || '')
     const session = store.sessions.find((s) => s.id === id) || getActiveSession(store)
@@ -377,7 +377,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('omni.duplicateSession', async (input) => {
+  handle('deck.duplicateSession', async (input) => {
     const store = await loadStore(orca)
     const id = String(input?.id || store.activeSessionId || '')
     const source = store.sessions.find((s) => s.id === id) || getActiveSession(store)
@@ -396,7 +396,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('omni.deleteSession', async (input) => {
+  handle('deck.deleteSession', async (input) => {
     const store = await loadStore(orca)
     const id = String(input?.id || store.activeSessionId)
     if (store.sessions.length <= 1) {
@@ -413,7 +413,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('omni.rebindPane', async (input) => {
+  handle('deck.rebindPane', async (input) => {
     const store = await loadStore(orca)
     const session = getActiveSession(store)
     const pane = session.panes.find((p) => p.id === input?.paneId)
@@ -435,7 +435,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('omni.addPane', async () => {
+  handle('deck.addPane', async () => {
     const store = await loadStore(orca)
     const session = getActiveSession(store)
     if (session.panes.length >= MAX_PANES) {
@@ -449,7 +449,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('omni.removePane', async (input) => {
+  handle('deck.removePane', async (input) => {
     const store = await loadStore(orca)
     const session = getActiveSession(store)
     const id = input?.id ? String(input.id) : session.panes[session.panes.length - 1]?.id
@@ -466,7 +466,7 @@ export default function activate(orca) {
   })
 
   // Presets remain as quick templates; they also appear as sessions after migration.
-  handle('omni.savePreset', async (input) => {
+  handle('deck.savePreset', async (input) => {
     const name = String(input?.name || '').trim() || 'Untitled'
     const store = await loadStore(orca)
     const session = getActiveSession(store)
@@ -476,7 +476,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store), presetId: session.id }
   })
 
-  handle('omni.loadPreset', async (input) => {
+  handle('deck.loadPreset', async (input) => {
     const store = await loadStore(orca)
     const id = String(input?.id || '')
     if (!store.sessions.some((s) => s.id === id)) {
@@ -487,7 +487,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('omni.deletePreset', async (input) => {
+  handle('deck.deletePreset', async (input) => {
     const store = await loadStore(orca)
     const id = String(input?.id || store.activeSessionId)
     if (store.sessions.length <= 1) {
@@ -499,7 +499,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('omni.applyGrid', async (input) => {
+  handle('deck.applyGrid', async (input) => {
     const cols = clampInt(input?.cols, 1, 4, 2)
     const rows = clampInt(input?.rows, 1, 4, 2)
     const store = await loadStore(orca)
@@ -514,11 +514,11 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('omni.focus', async (input) => {
+  handle('deck.focus', async (input) => {
     const terminalId = String(input?.terminalId || '')
     const workspaceId = input?.workspaceId ? String(input.workspaceId) : null
     // Default: terminal.focus only. workspace.open can reshuffle the window and
-    // hide OmniView (seen with some harnesses e.g. Copilot). Opt in with openWorkspace.
+    // hide AgentDeck (seen with some harnesses e.g. Copilot). Opt in with openWorkspace.
     const openWorkspace = Boolean(input?.openWorkspace)
     let openedWorkspace = false
     if (openWorkspace && workspaceId && orca.host.has('workspace.open')) {
@@ -582,7 +582,7 @@ export default function activate(orca) {
     return { focused: false, reason: switched.error || reason, openedWorkspace }
   })
 
-  handle('omni.openWorkspace', async (input) => {
+  handle('deck.openWorkspace', async (input) => {
     const workspaceId = String(input?.workspaceId || '')
     if (!workspaceId) {
       throw Object.assign(new Error('workspaceId required'), { code: 'invalid_params' })
@@ -591,7 +591,7 @@ export default function activate(orca) {
     return { opened: true }
   })
 
-  handle('omni.send', async (input) => {
+  handle('deck.send', async (input) => {
     const target = normalizeTarget(input)
     const text = String(input?.text ?? '')
     if (!target) {
@@ -627,7 +627,7 @@ export default function activate(orca) {
     return { accepted: true, screen: null, via: sent.via, key }
   })
 
-  handle('omni.copyContext', async (input) => {
+  handle('deck.copyContext', async (input) => {
     const terminalId = String(input?.terminalId || '')
     const workspaceId = input?.workspaceId ? String(input.workspaceId) : null
     let screen = null
@@ -650,9 +650,9 @@ export default function activate(orca) {
   })
 
   // Returns only screens the panel does not have yet (by rev). Reads run in the
-  // background and arrive as `omni.screens` posts, so one slow pane never holds
+  // background and arrive as `deck.screens` posts, so one slow pane never holds
   // back the others.
-  handle('omni.readScreens', async (input) => {
+  handle('deck.readScreens', async (input) => {
     /** @type {Array<{ key: string, target: ScreenTarget }>} */
     const targets = []
     const seen = new Set()
@@ -740,13 +740,13 @@ async function pushAttentionStatus(orca) {
   const count = needing.length
   try {
     await orca.host.call('statusBar.update', {
-      id: 'omni-attention',
-      text: count > 0 ? `Omni ${count}` : 'OmniView',
+      id: 'deck-attention',
+      text: count > 0 ? `Deck ${count}` : 'AgentDeck',
       tone: count > 0 ? 'warning' : 'neutral',
       tooltip:
         count > 0
-          ? `${count} agent${count === 1 ? '' : 's'} need you — open OmniView in the right sidebar`
-          : 'Open OmniView from the right sidebar',
+          ? `${count} agent${count === 1 ? '' : 's'} need you — open AgentDeck in the right sidebar`
+          : 'Open AgentDeck from the right sidebar',
       visible: true
     })
   } catch {
@@ -1459,7 +1459,7 @@ async function broadcastCatalog(orca, value) {
   if (reconcileStore(store, value.catalog, { partial: Boolean(value.meta?.partial) })) {
     await saveStore(orca, store)
   }
-  orca.panels.post('omni.catalog', {
+  orca.panels.post('deck.catalog', {
     catalog: value.catalog,
     meta: value.meta,
     layout: activeLayoutView(store),
@@ -2417,7 +2417,7 @@ async function botAvatarThumb(folder, botId, version) {
   const info = await stat(source).catch(() => null)
   if (!info) return null
   const safe = `${botId}-${version}`.replace(/[^\w.-]+/g, '_').slice(0, 120)
-  const dir = join(tmpdir(), 'omniview-avatars')
+  const dir = join(tmpdir(), 'agentdeck-avatars')
   const thumb = join(dir, `${safe}-${BOT_AVATAR_THUMB_PX}.png`)
   if (avatarThumbs.has(thumb)) return avatarThumbs.get(thumb)
 
@@ -2477,7 +2477,7 @@ function firstParagraph(text) {
 
 /**
  * Orca CLI almost always wraps payloads as `{ ok, result }` (sometimes `data`).
- * Older OmniView only looked at top-level keys, so bot/host/worktree lists
+ * Older AgentDeck only looked at top-level keys, so bot/host/worktree lists
  * parsed as empty even when the CLI succeeded.
  */
 function unwrapCliPayload(payload) {
@@ -2791,7 +2791,7 @@ function spawnOrca(args, opts) {
 
 function formatContextText(context) {
   const lines = [
-    `OmniView context`,
+    `AgentDeck context`,
     `kind: ${context.kind || 'unknown'}`,
     `label: ${context.label || ''}`,
     `workspace: ${context.workspaceName || context.workspaceId || ''}`,
@@ -3019,7 +3019,7 @@ function setScreen(orca, key, entry, text, source, state = null) {
         }
       }
       if (Object.keys(payload).length) {
-        orca.panels.post('omni.screens', { screens: payload, at: Date.now() })
+        orca.panels.post('deck.screens', { screens: payload, at: Date.now() })
       }
     }, SCREEN_PUSH_BATCH_MS)
   }
@@ -3804,7 +3804,7 @@ async function sendToChat(orca, target, text) {
     '--type',
     'question',
     '--subject',
-    'OmniView',
+    'AgentDeck',
     `--body=${text}`,
     '--json'
   ]

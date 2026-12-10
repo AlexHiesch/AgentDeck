@@ -1,8 +1,8 @@
-# OmniView
+# AgentDeck
 
-Cross-worktree **command center** for [Orca](https://github.com/stablyai/orca).
+Formerly OmniView. Cross-worktree **command center** for [Orca](https://github.com/stablyai/orca).
 
-Orca’s native splits stay inside one worktree. OmniView mosaics up to **16** live terminals, agent chats, and bots from this computer **and every paired Orca server** into saved **sessions** you can switch between.
+Orca’s native splits stay inside one worktree. AgentDeck mosaics up to **16** live terminals, agent chats, and bots from this computer **and every paired Orca server** into saved **sessions** you can switch between.
 
 ## Install
 
@@ -14,23 +14,23 @@ In Orca → **Settings → Plugins → Install from URL**:
 https://github.com/AlexHiesch/orca-omniview
 ```
 
-Or add the community catalog once (`https://github.com/stablyai/orca-community-plugins.git`, ref `main`), then search for **OmniView**.
+Or add the community catalog once (`https://github.com/stablyai/orca-community-plugins.git`, ref `main`), then search for **AgentDeck**.
 
 ### From zip / local folder
 
 1. Orca **≥ 1.4.291**
 2. Settings → Plugins → add this folder (or a release zip) as a development / local plugin
 3. Approve capabilities
-4. Open **OmniView** from the right sidebar
+4. Open **AgentDeck** from the right sidebar
 
 ## Use
 
 - **Sessions** — New / Duplicate / Rename / Delete; switch with the chips under the toolbar. Each session is its own mosaic and auto-saves.
 - **+ / −** — add or remove panes one by one (optional 2×2 / 3×3 / 4×4 snaps)
-- **Fleet rail** — Agents / Bots / Terms (empty workspaces are omitted — nothing to bind); Local / Remote filters; drag onto a pane or double-click. The chips under the heading show which servers answered, and how many `orca` CLI processes OmniView started in the last minute.
+- **Fleet rail** — Agents / Bots / Terms (empty workspaces are omitted — nothing to bind); Local / Remote filters; drag onto a pane or double-click. The chips under the heading show which servers answered, and how many `orca` CLI processes AgentDeck started in the last minute.
 - **Multi-select** — click, shift-click, ⌘/Ctrl-click, or checkboxes → **Color selected**
 - **Compose** — ❯ prompt + Enter sends into the live terminal or chat. Unsent text and the per-pane history survive closing the panel.
-- **↗** — soft-focus the real terminal, or open the chat in Orca (keeps OmniView open)
+- **↗** — soft-focus the real terminal, or open the chat in Orca (keeps AgentDeck open)
 
 ### What a pane can show
 
@@ -47,7 +47,7 @@ Icons are Orca's own: the harness mark for each agent, and the picture you gave 
 ### How it stays light
 
 - Terminals on this computer are read through Orca's in-process plugin API. An idle terminal costs nothing.
-- Everything else — paired servers, chats, bots — needs the `orca` CLI, and each call starts a process. OmniView queues those calls, re-reads a pane only when it changed or is due, and backs off on idle panes.
+- Everything else — paired servers, chats, bots — needs the `orca` CLI, and each call starts a process. AgentDeck queues those calls, re-reads a pane only when it changed or is due, and backs off on idle panes.
 - Nothing is read while the panel is hidden.
 - The fleet list and your boards are cached, so opening the panel and switching sessions paint from memory and refresh in the background.
 
@@ -70,7 +70,7 @@ Community plugins list automatically — no PR to `stablyai/orca-plugins`.
 
 1. Public GitHub repo with `orca-plugin.json` at the root (this one)
 2. Add the GitHub topic **`orca-plugin`**
-3. Push a version tag: `git tag v1.4.6 && git push origin v1.4.6`
+3. Push a version tag: `git tag v1.5.0 && git push origin v1.5.0`
 4. Check status: https://orca.dev/plugins/AlexHiesch/orca-omniview
 
 ## License
