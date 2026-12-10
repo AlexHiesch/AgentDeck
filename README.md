@@ -70,7 +70,7 @@ Community plugins list automatically — no PR to `stablyai/orca-plugins`.
 
 1. Public GitHub repo with `orca-plugin.json` at the root (this one)
 2. Add the GitHub topic **`orca-plugin`**
-3. Push a version tag: `git tag v1.5.1 && git push origin v1.5.1`
+3. Push a version tag: `git tag v1.5.2 && git push origin v1.5.2`
 4. Check status: https://orca.dev/plugins/AlexHiesch/AgentDeck
 
 ## License

@@ -11,7 +11,7 @@ import { join } from 'node:path'
 const LAYOUT_KEY = 'deck.layout'
 const CATALOG_CACHE_KEY = 'deck.catalogCache'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.5.1'
+const PLUGIN_VERSION = '1.5.2'
 
 /** Agents whose terminal transcripts `orca agent read` can parse. Everyone else is a live terminal. */
 const TRANSCRIPT_AGENTS = new Set([
@@ -3250,7 +3250,12 @@ function refreshScreen(orca, target, opts = {}) {
   const entry = screenEntry(key)
   entry.wantedAt = Date.now()
   entry.aliases = screenAliasesFor(resolved, key)
-  if (entry.inflight) return entry.inflight
+  if (entry.inflight) {
+    // A send or a still-running turn arrived while a read was out. Do it again
+    // when that read returns, instead of dropping the update.
+    if (opts.force || opts.priority || entry.state === 'working') entry.again = opts
+    return entry.inflight
+  }
   // Chats and transcript-backed agents use `agent read`. Pi and a missing
   // transcript fall through to the live terminal; that is the screen Orca can show.
   const sessionChatId = resolved.chatId || resolved.sessionId || null
@@ -3266,6 +3271,9 @@ function refreshScreen(orca, target, opts = {}) {
     .catch((error) => orca.log(`screen read failed for ${key}: ${error?.message || error}`))
     .then(() => {
       if (entry.inflight === run) entry.inflight = null
+      const again = entry.again
+      entry.again = null
+      if (again) void refreshScreen(orca, target, { ...again, force: true })
     })
   entry.inflight = run
   return run
@@ -3432,13 +3440,29 @@ async function refreshScreenViaCli(orca, terminalId, entry, environment, opts, h
   }
   const frame = await readScreenFromCli(terminalId, environment, entry, isUrgentRead(entry, opts))
   if (frame.ok) {
-    const text = frame.text.trim() ? frame.text : `// no output yet for ${terminalId}`
-    const changed = setScreen(orca, terminalId, entry, text, frame.source)
+    let text = frame.text.trim() ? frame.text : `// no output yet for ${terminalId}`
+    let source = frame.source
+    // A remote --screen can keep returning the same frame while the stream
+    // (what the person is typing, or the bot just printed) has moved on.
+    if (environment && (opts.priority || opts.force) && text === (entry.text || '').trim()) {
+      const stream = await runOrca(
+        ['terminal', 'read', '--terminal', String(terminalId), '--json'],
+        { environment, timeoutMs: 9000, lane: screenCliLane, urgent: true }
+      )
+      if (stream.ok) {
+        const streamText = coerceScreenText(stream.payload).trim()
+        if (streamText && streamText !== text) {
+          text = streamText
+          source = 'stream'
+        }
+      }
+    }
+    const changed = setScreen(orca, terminalId, entry, text, source)
     entry.fails = 0
     entry.unchanged = changed ? 0 : entry.unchanged + 1
     if (changed) entry.changedAt = Date.now()
     const step = opts.priority ? 0 : Math.min(entry.unchanged, REMOTE_SCREEN_STEPS_MS.length - 1)
-    entry.nextAt = Date.now() + REMOTE_SCREEN_STEPS_MS[step]
+    entry.nextAt = Date.now() + (opts.priority ? 1000 : REMOTE_SCREEN_STEPS_MS[step])
     return
   }
   if (frame.missing) cliDownUntil = Date.now() + CLI_DOWN_BACKOFF_MS
@@ -3578,10 +3602,32 @@ async function sendToTerminal(orca, terminalId, hostHint, text, enter) {
 /** `<environment>:<bot name>` → the chat a message to that bot lands in. */
 const botHomeChats = new Map()
 
-async function resolveBotHomeChat(botAddress, environment, { force = false, urgent = false } = {}) {
+function botChatIdOf(chat) {
+  return chat?.id
+    ? String(chat.id).replace(/^chat:/, '').replace(SESSION_ADDRESS_PREFIX, '')
+    : null
+}
+
+function describeBotChat(chat) {
+  if (!chat) return { chatId: null, title: null, lastSaid: null, lastAsked: null, followed: false }
+  const ownerHome = Boolean(chat.home && (chat.homeOf ?? 'owner') === 'owner')
+  return {
+    chatId: botChatIdOf(chat),
+    title: ownerHome ? 'Home Chat' : chat.title || null,
+    lastSaid: chat.lastSaid ? String(chat.lastSaid) : null,
+    lastAsked: chat.lastAsked ? String(chat.lastAsked) : null,
+    followed: false
+  }
+}
+
+async function resolveBotHomeChat(
+  botAddress,
+  environment,
+  { force = false, urgent = false, followActivity = false } = {}
+) {
   const cacheKey = `${environment || 'local'}:${String(botAddress).toLowerCase()}`
   const cached = botHomeChats.get(cacheKey)
-  if (cached && !force) {
+  if (cached && !force && !followActivity) {
     const ttl = cached.chatId ? BOT_HOME_CHAT_TTL_MS : BOT_HOME_CHAT_RETRY_MS
     if (Date.now() - cached.at < ttl) return cached
   }
@@ -3597,6 +3643,9 @@ async function resolveBotHomeChat(botAddress, environment, { force = false, urge
     value = {
       chatId: cached?.chatId || null,
       title: cached?.title || null,
+      lastSaid: cached?.lastSaid || null,
+      lastAsked: cached?.lastAsked || null,
+      followed: false,
       error: result.error || 'bot chats failed',
       missing: Boolean(result.missing),
       at: Date.now()
@@ -3604,20 +3653,37 @@ async function resolveBotHomeChat(botAddress, environment, { force = false, urge
   } else {
     const open = extractArray(result.payload, ['chats']).filter((chat) => chat?.id && !chat.closed)
     const ownerHome = open.find((chat) => chat.home && (chat.homeOf ?? 'owner') === 'owner')
-    const picked =
-      ownerHome ||
-      open.find((chat) => chat.home) ||
-      [...open].sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0))[0] ||
-      null
+    const newest = [...open].sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0))[0]
+    const home = ownerHome || open.find((chat) => chat.home) || newest || null
+    // Home stays the send target. While a turn is in progress, a newer chat is where the
+    // bot actually went (a task chat), and Home's transcript sits on "working…".
+    const live =
+      followActivity &&
+      newest &&
+      home &&
+      newest !== home &&
+      (newest.lastActivityAt || 0) > (home.lastActivityAt || 0)
+        ? newest
+        : home
+    const described = describeBotChat(live)
     value = {
-      chatId: picked
-        ? String(picked.id).replace(/^chat:/, '').replace(SESSION_ADDRESS_PREFIX, '')
-        : null,
-      title: picked ? (picked.home ? 'Home Chat' : picked.title || null) : null,
-      error: picked ? null : 'no open chat yet',
+      ...described,
+      followed: Boolean(live && home && live !== home),
+      error: live ? null : 'no open chat yet',
       missing: false,
       at: Date.now()
     }
+    // Cache Home, not the task chat, so a later send still lands where Orca mails the bot.
+    if (home) {
+      const homeDescribed = describeBotChat(home)
+      botHomeChats.set(cacheKey, {
+        ...homeDescribed,
+        error: null,
+        missing: false,
+        at: Date.now()
+      })
+    }
+    if (value.chatId) return value
   }
   if (!value.chatId) {
     const listed = await lookupBotHomeFromAgentList(botAddress, environment, { urgent })
@@ -3674,7 +3740,8 @@ async function refreshChatScreen(orca, key, entry, target, opts) {
     return
   }
   const environment = environmentForChat(target)
-  const urgent = isUrgentRead(entry, opts)
+  const working = entry.state === 'working'
+  const urgent = isUrgentRead(entry, opts) || working || Boolean(opts.priority)
   // Immediate text so the pane is never stuck on the panel's empty placeholder while the CLI runs.
   if (entry.text == null || entry.source === 'loading') {
     const where = environment
@@ -3688,7 +3755,10 @@ async function refreshChatScreen(orca, key, entry, target, opts) {
   const fail = (error, missing) => {
     if (missing) cliDownUntil = Date.now() + CLI_DOWN_BACKOFF_MS
     entry.fails += 1
-    entry.nextAt = Date.now() + Math.min(60000, 5000 * 2 ** Math.min(entry.fails - 1, 4))
+    // A turn that was still running must not sit on the last "working…" frame for a minute.
+    entry.nextAt =
+      Date.now() +
+      (working ? 1500 : Math.min(60000, 5000 * 2 ** Math.min(entry.fails - 1, 4)))
     // Replace empty/loading tips; keep a real transcript that already made it onto the pane.
     if (entry.text == null || entry.source === 'empty' || entry.source === 'loading') {
       const where = environment ? ` on ${hostLabels.get(`runtime:${environment}`) || environment}` : ''
@@ -3698,19 +3768,24 @@ async function refreshChatScreen(orca, key, entry, target, opts) {
 
   let chatId = target.chatId || target.sessionId || null
   let chatTitle = null
+  let chatMeta = null
   if (!chatId && target.terminalId) {
     const resolved = resolveScreenTarget(target)
     if (resolved?.sessionId) chatId = resolved.sessionId
   }
-  if (!chatId && target.botAddress) {
-    const home = await resolveBotHomeChat(target.botAddress, environment, {
-      force: Boolean(opts.force) || entry.fails > 0,
-      urgent
+  // A bot with no chat id always resolves Home. Once that transcript is stuck on
+  // "working…", look again and follow a newer task chat the bot opened.
+  if (target.botAddress && (!chatId || working)) {
+    chatMeta = await resolveBotHomeChat(target.botAddress, environment, {
+      force: Boolean(opts.force) || entry.fails > 0 || working,
+      urgent,
+      followActivity: working
     })
-    chatId = home.chatId
-    chatTitle = home.title
-    if (!chatId) {
-      fail(home.error || 'no open chat', home.missing)
+    if (chatMeta.chatId) {
+      chatId = chatMeta.chatId
+      chatTitle = chatMeta.title
+    } else if (!chatId) {
+      fail(chatMeta.error || 'no open chat', chatMeta.missing)
       return
     }
   }
@@ -3743,14 +3818,33 @@ async function refreshChatScreen(orca, key, entry, target, opts) {
   }
   const read = unwrapCliPayload(result.payload) || {}
   const state = typeof read.state === 'string' ? read.state : null
-  const text = formatChatTranscript(read, chatTitle)
+  let text = formatChatTranscript(read, chatTitle, chatMeta?.followed ? chatTitle : null)
+  text = appendUnseenReply(text, chatMeta)
+  const transcriptChanged = text !== entry.text || entry.state !== state
+  // agent read keeps the last committed turn. While that turn is still "working",
+  // the live terminal (tools, typed input) is what has actually moved.
+  if (state === 'working' && target.terminalId && !opts.fromTerminal && !transcriptChanged) {
+    const live = await readScreenFromCli(target.terminalId, environment, entry, true)
+    const frame = live.ok ? live.text.trim() : ''
+    if (frame && !text.includes(frame.slice(0, 80))) {
+      text = `${text}\n\n— live terminal —\n${frame}`
+    }
+  }
   const changed = setScreen(orca, key, entry, text, 'chat', state)
   entry.fails = 0
   entry.unchanged = changed ? 0 : entry.unchanged + 1
   if (changed) entry.changedAt = Date.now()
   const idleStep = Math.min(entry.unchanged, CHAT_IDLE_STEPS_MS.length - 1)
   entry.nextAt =
-    Date.now() + (state === 'working' || opts.priority ? CHAT_WORKING_MS : CHAT_IDLE_STEPS_MS[idleStep])
+    Date.now() + (state === 'working' || opts.priority ? 1000 : CHAT_IDLE_STEPS_MS[idleStep])
+}
+
+function appendUnseenReply(text, chat) {
+  const said = String(chat?.lastSaid || '').trim()
+  if (!said) return text
+  const probe = said.slice(0, 80)
+  if (!probe || text.includes(probe)) return text
+  return `${text}\n\n${said}`
 }
 
 /** When `agent read` has no transcript, show the terminal that session is attached to. */
@@ -3803,10 +3897,11 @@ async function paintTerminalInstead(orca, key, entry, target, opts) {
 }
 
 /** A chat as plain text, newest at the bottom, the way a terminal pane reads. */
-function formatChatTranscript(read, chatTitle) {
+function formatChatTranscript(read, chatTitle, followedTitle) {
   const entries = Array.isArray(read?.entries) ? read.entries : []
   /** @type {string[]} */
   const blocks = []
+  if (followedTitle) blocks.push(`— ${followedTitle} · newer than Home Chat`)
   if (read?.limited) blocks.push('… earlier messages are not shown')
   const tool = (t) => `  ⚙ ${t?.name || 'tool'}${t?.state ? ` · ${t.state}` : ''}`
   for (const entry of entries) {
