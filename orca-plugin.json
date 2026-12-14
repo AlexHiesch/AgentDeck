@@ -3,9 +3,9 @@
   "manifestVersion": 2,
   "execution": "trusted-worker",
   "id": "agentdeck",
-  "name": "AgentDeck",
-  "version": "1.5.5",
-  "description": "Cross-worktree command center: mosaic up to 16 live agents, chats, bots, bot groups, and terminals from this computer and paired Orca servers into saved AgentDeck sessions.",
+  "name": "OmniView",
+  "version": "1.5.6",
+  "description": "Cross-worktree command center: mosaic up to 16 live agents, chats, bots, bot groups, and terminals from this computer and paired Orca servers into saved sessions.",
   "author": {
     "name": "Alex Hiesch",
     "url": "https://github.com/AlexHiesch"
@@ -22,7 +22,7 @@
     "panels": [
       {
         "id": "command-center",
-        "title": "AgentDeck",
+        "title": "OmniView",
         "icon": {
           "path": "M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z",
           "viewBox": "0 0 24 24",
@@ -36,7 +36,7 @@
     "commands": [
       {
         "id": "deck.refresh",
-        "title": "AgentDeck: Refresh fleet"
+        "title": "OmniView: Refresh fleet"
       }
     ],
     "events": [
@@ -56,10 +56,10 @@
     "statusBarItems": [
       {
         "id": "deck-attention",
-        "text": "AgentDeck",
+        "text": "OmniView",
         "icon": "globe",
         "tone": "neutral",
-        "tooltip": "Open AgentDeck from the right sidebar",
+        "tooltip": "Open OmniView from the right sidebar",
         "command": "deck.refresh"
       }
     ],
@@ -92,7 +92,7 @@
       {
         "key": "maxCatalogTerminals",
         "title": "Max terminals scanned per workspace",
-        "description": "Caps how many terminals AgentDeck lists from each workspace when building the catalog.",
+        "description": "Caps how many terminals OmniView lists from each workspace when building the catalog.",
         "type": "integer",
         "default": 50,
         "minimum": 1,
@@ -101,7 +101,7 @@
       {
         "key": "liveFleet",
         "title": "Live fleet sync",
-        "description": "Keep the fleet list current while AgentDeck is visible. Off: the list only updates on Refresh fleet.",
+        "description": "Keep the fleet list current while OmniView is visible. Off: the list only updates on Refresh fleet.",
         "type": "boolean",
         "default": true
       },
