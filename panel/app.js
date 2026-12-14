@@ -1,7 +1,7 @@
 'use strict'
 
 /**
- * AgentDeck panel — keeps the DOM stable while screens poll so compose never loses focus.
+ * OmniView panel — keeps the DOM stable while screens poll so compose never loses focus.
  * Full harness TUIs (slash commands, handoff menus) live in Orca; we open/focus there.
  */
 
@@ -743,7 +743,7 @@ function setPluginVersion(version) {
   const v = String(version || fallback || '').trim()
   if (!v || v === '…' || v === '...') return
   versionEl.textContent = v.startsWith('v') ? v : `v${v}`
-  versionEl.title = `AgentDeck plugin ${versionEl.textContent}`
+  versionEl.title = `OmniView plugin ${versionEl.textContent}`
 }
 
 function rememberActiveLayout() {
@@ -1027,7 +1027,7 @@ function renderRail() {
     const hints = []
     if (state.hostFilter === 'remote') {
       hints.push(
-        'No surfaces on a paired server. AgentDeck asks each server from <code>orca host list</code> for its terminals, chats and bots; the line above shows which ones answered.'
+        'No surfaces on a paired server. OmniView asks each server from <code>orca host list</code> for its terminals, chats and bots; the line above shows which ones answered.'
       )
     }
     if (state.kindFilter === 'bot') {
@@ -1132,7 +1132,7 @@ function renderFleetMeta() {
   }
   if (cli?.callsPerMinute != null) {
     parts.push(
-      `<span class="route" title="How many orca processes AgentDeck started in the last minute to read paired servers, chats, bots, and rendered screens. Open terminals on this computer are read without that.">${cli.callsPerMinute} Orca commands in the last minute</span>`
+      `<span class="route" title="How many orca processes OmniView started in the last minute to read paired servers, chats, bots, and rendered screens. Open terminals on this computer are read without that.">${cli.callsPerMinute} Orca commands in the last minute</span>`
     )
   }
   el.fleetRoutes.innerHTML = parts.join('')
@@ -1269,7 +1269,7 @@ function agentIconHtml(agent) {
   return `<img src="${escapeAttr(src)}" alt="" draggable="false" />`
 }
 
-/** The picture a bot's owner gave it. Orca only lets AgentDeck read it for bots on this computer. */
+/** The picture a bot's owner gave it. Orca only lets OmniView read it for bots on this computer. */
 function botAvatarFor(item) {
   if (!item?.botAddress || isRemoteSurface(item) || item.botOn) return null
   return state.meta?.botAvatars?.[`local:${String(item.botAddress).toLowerCase()}`] || null
@@ -2629,7 +2629,7 @@ async function openInOrca(paneId, { openWorkspace = false, wake = false } = {}) 
   if (!pane?.binding) return
   try {
     // The arrow only reveals something already open. Wake is the action that
-    // reopens an asleep session, and it can cover AgentDeck.
+    // reopens an asleep session, and it can cover OmniView.
     const result = await request('deck.focus', {
       ...screenTarget(pane.binding),
       workspaceId: pane.binding.workspaceId,

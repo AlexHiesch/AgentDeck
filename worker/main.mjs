@@ -1,5 +1,5 @@
 /**
- * AgentDeck worker — fleet catalog (local + remote), screens, flexible layouts, attention.
+ * OmniView worker — fleet catalog (local + remote), screens, flexible layouts, attention.
  */
 
 import { spawn } from 'node:child_process'
@@ -31,7 +31,7 @@ import { interpretAgentShow, mergeLiveTerminal, pairedEnvironment } from './surf
 const LAYOUT_KEY = 'deck.layout'
 const CATALOG_CACHE_KEY = 'deck.catalogCache'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.5.5'
+const PLUGIN_VERSION = '1.5.6'
 const CREATE_FRESH_MS = 20000
 const GROUP_LIST_UNSUPPORTED_MS = 10 * 60 * 1000
 
@@ -201,7 +201,7 @@ export default function activate(orca) {
     await pushAttentionStatus(orca)
     await broadcastCatalog(orca, value)
     const { catalog, meta } = value
-    return `AgentDeck: ${catalog.length} surfaces (${meta.localWorkspaces} local workspaces · ${meta.remoteSurfaces} remote surfaces).`
+    return `OmniView: ${catalog.length} surfaces (${meta.localWorkspaces} local workspaces · ${meta.remoteSurfaces} remote surfaces).`
   })
 
   orca.events.on('agent.status.changed', async (payload) => {
@@ -237,7 +237,7 @@ export default function activate(orca) {
     if (needsYou) {
       try {
         await orca.host.call('notifications.show', {
-          title: 'AgentDeck — needs you',
+          title: 'OmniView — needs you',
           body: payload.title || payload.terminalId || 'An agent is waiting'
         })
       } catch {
@@ -869,12 +869,12 @@ async function pushAttentionStatus(orca) {
   try {
     await orca.host.call('statusBar.update', {
       id: 'deck-attention',
-      text: count > 0 ? `Deck ${count}` : 'AgentDeck',
+      text: count > 0 ? `OmniView ${count}` : 'OmniView',
       tone: count > 0 ? 'warning' : 'neutral',
       tooltip:
         count > 0
-          ? `${count} agent${count === 1 ? '' : 's'} need you — open AgentDeck in the right sidebar`
-          : 'Open AgentDeck from the right sidebar',
+          ? `${count} agent${count === 1 ? '' : 's'} need you — open OmniView in the right sidebar`
+          : 'Open OmniView from the right sidebar',
       visible: true
     })
   } catch {
@@ -2749,7 +2749,7 @@ async function createTerminalInWorkspace(orca, workspace, title) {
   const args = ['terminal', 'create', '--worktree', worktreeSelector(workspace.id), '--json']
   if (title) args.push('--title', title)
   // No --focus. A headless paired server throws "No renderer window", and focus
-  // would cover AgentDeck. Local interactive creates are renderer-backed, so the
+  // would cover OmniView. Local interactive creates are renderer-backed, so the
   // shell starts at the window's columns instead of an 80×24 background PTY.
   const created = await runOrca(args, { environment, timeoutMs: 20000 })
   const described = created.ok ? describeLaunch(created.payload) : null
@@ -2966,7 +2966,7 @@ function firstParagraph(text) {
 
 /**
  * Orca CLI almost always wraps payloads as `{ ok, result }` (sometimes `data`).
- * Older AgentDeck only looked at top-level keys, so bot/host/worktree lists
+ * Older builds only looked at top-level keys, so bot/host/worktree lists
  * parsed as empty even when the CLI succeeded.
  */
 function unwrapCliPayload(payload) {
@@ -3280,7 +3280,7 @@ function spawnOrca(args, opts) {
 
 function formatContextText(context) {
   const lines = [
-    `AgentDeck context`,
+    `OmniView context`,
     `kind: ${context.kind || 'unknown'}`,
     `label: ${context.label || ''}`,
     `workspace: ${context.workspaceName || context.workspaceId || ''}`,
@@ -4644,7 +4644,7 @@ async function sendToChat(orca, target, text) {
     '--type',
     'question',
     '--subject',
-    'AgentDeck',
+    'OmniView',
     `--body=${text}`,
     '--json'
   ]
